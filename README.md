@@ -4,12 +4,12 @@ Custom [MCP](https://modelcontextprotocol.io) tool servers for a homelab's AI ag
 repository, one image (`ghcr.io/dapperdivers/mcp-servers`); the container's argument picks
 which server runs.
 
-| Server      | Tools                                | What it reads                                                                               |
-| ----------- | ------------------------------------ | ------------------------------------------------------------------------------------------- |
-| `cve`       | `cve_lookup`, `kev_recent`           | NVD severity, CISA known-exploited status and EPSS score for a CVE; recent KEV additions.   |
-| `deals`     | `ebay_search`, `gsa_auctions_search` | Live eBay US listings (eBay Browse API) and active federal surplus lots (GSA Auctions API). |
-| `weather`   | `weather_outlook`, `night_sky`       | US forecast and alerts for a point; tonight's sky (moon, planets, ISS passes, clouds).       |
-| `web-fetch` | `fetch`                              | Any public web page, returned as Markdown (the upstream `mcp-server-fetch`, unchanged).     |
+| Server      | Tools                                             | What it reads                                                                                                    |
+| ----------- | ------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `cve`       | `cve_lookup`, `kev_recent`                        | NVD severity, CISA known-exploited status and EPSS score for a CVE; recent KEV additions.                        |
+| `deals`     | `ebay_search`, `ebay_item`, `gsa_auctions_search` | Live eBay US listings and auctions, and one listing in full (eBay Browse API); active federal surplus lots (GSA Auctions API). |
+| `weather`   | `weather_outlook`, `night_sky`                    | US forecast and alerts for a point; tonight's sky (moon, planets, ISS passes, clouds).                            |
+| `web-fetch` | `fetch`                                           | Any public web page, returned as Markdown (the upstream `mcp-server-fetch`, unchanged).                          |
 
 Every server here is read-only.
 
@@ -34,13 +34,32 @@ policy, so one server's network access and credentials are never shared with ano
 
 | Variable                               | Needed for            | Without it                                                              |
 | -------------------------------------- | --------------------- | ----------------------------------------------------------------------- |
-| `EBAY_CLIENT_ID`, `EBAY_CLIENT_SECRET` | `ebay_search`         | The tool answers "eBay is not configured".                              |
+| `EBAY_CLIENT_ID`, `EBAY_CLIENT_SECRET` | `ebay_search`, `ebay_item` | Both tools answer "eBay is not configured".                        |
 | `GSA_API_KEY`                          | `gsa_auctions_search` | The shared `DEMO_KEY` is used, which allows only a few dozen calls a day. |
 
 - **`ebay_search`** returns Buy It Now listings located in the US, cheapest first, with
   "for parts" excluded. Shipping, total and price per TB are computed in code. Lots and
   bundles are flagged and left out of the summary. These are asking prices; eBay's sold-price
   API is not open to ordinary developers.
+  - `listing_type` is `buy_it_now` (the default), `auction` or `both`. Auctions come back
+    in their own `auctions` list, ending soonest first, with current bid, bid count, end
+    time (UTC) and time remaining.
+  - Auction bids are not prices. Every figure is labelled `asking` or `current_bid`, an
+    auction record has no price, total or price per TB, and the summary is computed from
+    Buy It Now asking prices only.
+  - `include_non_us` also returns items located outside the US that ship to the US; every
+    result says `outside_us` true or false.
+- **`ebay_item`** opens one listing from its item number (the digits in
+  `https://www.ebay.com/itm/<number>`) or its URL: price and what kind it is, buying options,
+  condition and the seller's condition notes, quantity available and sold, every shipping
+  option with its cost, item location, seller feedback, return terms, item specifics, the
+  description as plain text (cut at 1500 characters, and it says so), image count and, for
+  an auction, bid count and end time. A field eBay did not send is left out or reads "not
+  stated". eBay prices calculated shipping only for a destination, so the caller may pass
+  `ship_to_zip`; nothing about a location is stored or configured here. A listing with
+  variations returns the list of them. A listing that is not found or has ended says so.
+- Both eBay tools only read (search and item lookups with an application token). Nothing
+  here can bid, watch, offer or buy.
 - **`gsa_auctions_search`** matches whole words or phrases against every active lot (name
   and, optionally, description) and returns closing date, pickup location and link. The full
   list is cached for an hour.

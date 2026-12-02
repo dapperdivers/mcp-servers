@@ -16,7 +16,7 @@ from mcp_servers import serving
 TOKEN = "test-token"
 EXPECTED_TOOLS = {
     "cve": {"cve_lookup", "kev_recent"},
-    "deals": {"ebay_search", "gsa_auctions_search"},
+    "deals": {"ebay_item", "ebay_search", "gsa_auctions_search"},
     "weather": {"night_sky", "weather_outlook"},
     "web-fetch": {"fetch"},
 }
