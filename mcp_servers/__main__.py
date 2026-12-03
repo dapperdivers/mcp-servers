@@ -14,6 +14,7 @@ SERVERS = {
     "cve": ("cve", "CVE lookup: NVD severity, CISA known-exploited status, EPSS score."),
     "deals": ("deals", "Hardware prices: live eBay US listings and active GSA Auctions surplus lots."),
     "weather": ("weather", "US forecast, alerts and tonight's sky for a point (NWS, Skyfield)."),
+    "web-browser": ("web_browser", "Read a public web page in a real browser (Camoufox), for pages web-fetch cannot."),
     "web-fetch": ("web_fetch", "Read a public web page as Markdown (upstream mcp-server-fetch)."),
     "web-search": ("web_search", "Search the web through the cluster's SearXNG (needs SEARXNG_URL)."),
 }

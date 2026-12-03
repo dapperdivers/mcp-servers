@@ -9,6 +9,7 @@ which server runs.
 | `cve`       | `cve_lookup`, `kev_recent`                        | NVD severity, CISA known-exploited status and EPSS score for a CVE; recent KEV additions.                        |
 | `deals`     | `ebay_search`, `ebay_item`, `gsa_auctions_search` | Live eBay US listings and auctions, and one listing in full (eBay Browse API); active federal surplus lots (GSA Auctions API). |
 | `weather`   | `weather_outlook`, `night_sky`                    | US forecast and alerts for a point; tonight's sky (moon, planets, ISS passes, clouds).                            |
+| `web-browser` | `read_page`                                    | A public web page opened in Camoufox (a Firefox build), for pages `web-fetch` cannot read: final URL, title and visible text. |
 | `web-fetch` | `fetch`                                           | Any public web page, returned as Markdown (the upstream `mcp-server-fetch`, unchanged; each fetch's host and outcome are logged). |
 | `web-search` | `search`                                         | Web search results (title, URL, snippet, engines) from the cluster's own SearXNG.                                |
 
@@ -104,6 +105,46 @@ ID); the GSA key is free from <https://api.data.gov/signup>.
 | Variable       | Needed for | Without it                                                  |
 | -------------- | ---------- | ----------------------------------------------------------- |
 | `NASA_API_KEY` | nothing    | The asteroid list uses the shared `DEMO_KEY` (a few dozen calls a day). An api.data.gov key works. |
+
+### web-browser
+
+No variables. Camoufox and its browser are installed in the image at build time (see the
+`Dockerfile` header); nothing is downloaded at run time.
+
+- **`read_page`** takes `url` (`http` or `https`), `max_length` (characters of text to
+  return, default 5000, at most 100000) and `start_index` (where to continue in a long
+  page; each answer gives `next_start_index` while there is more). It loads the page, waits
+  for the network to go quiet (at most 10 seconds after the page has loaded) and returns the
+  final URL, the HTTP status, the title and the page's visible text (what `innerText` gives:
+  text hidden with CSS is not returned), with its total length.
+- It reads pages; it does not operate them. There is no other tool: no script execution, no
+  clicking or typing, no form submission, no screenshots, no downloads, and no cookies or
+  sessions kept between calls.
+- **Public addresses only.** A URL whose host resolves to any private, loopback,
+  link-local, carrier-grade NAT, multicast, reserved or metadata address (IPv4 inside IPv6
+  included) is refused before a browser starts. Every request the browser makes goes
+  through the same check in a route handler and is aborted when it fails: each redirect
+  hop, and every request the page itself makes (images, scripts, `fetch`). The redirect
+  chain and the final URL are checked again after loading. WebSockets, WebRTC, service
+  workers, DNS prefetching and speculative connections are switched off, since a route
+  handler cannot see them. The answer says how many requests were blocked. The cluster's
+  network policy is the second layer, not the only one: the browser resolves names itself,
+  so a host that changes its address between the check and the request is caught there.
+- **A fresh browser for every call**, with one fresh context, closed afterwards. Nothing
+  persists.
+- **One page at a time.** Calls queue; a call that has waited 90 seconds for the browser is
+  refused with `busy`.
+- **Limits:** 30 seconds for the page to load, 75 seconds for the whole call (browser start
+  and close included), and 10 MB for any one response (40 MB for all of a page's responses
+  together, as their `Content-Length` says). A page over either cap is not returned.
+- **No CAPTCHA solving and no logins.** A page that looks like a CAPTCHA or bot check, or
+  like a login wall, is returned as it is with a short `note` saying so.
+- **Page text is untrusted.** Control and formatting characters are stripped and the text
+  is returned as data; nothing is added to it. Errors are short (`refused: ...`,
+  `timed out: ...`, `busy: ...`), never a traceback.
+- Network: any public address on 80 and 443. Without gVisor (Firefox's own sandbox does not
+  start under it), the checks above, a read-only root filesystem, dropped capabilities and
+  no service account token are what protect the node.
 
 ### web-fetch
 
