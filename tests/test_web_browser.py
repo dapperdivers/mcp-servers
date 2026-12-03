@@ -390,7 +390,8 @@ class Policy(Annotated):
         self.assertEqual(wb.b85decode_314("0"), b"")  # a lone last character: no bytes, no error
 
     def test_fontconfig_goes_under_tmpdir_and_is_created(self):
-        scratch = tempfile.mkdtemp()
+        # CI runs the suite with a read-only root and no /tmp mount; /dev/shm is writable there.
+        scratch = tempfile.mkdtemp(dir=None if os.access("/tmp", os.W_OK) else "/dev/shm")
         self.addCleanup(shutil.rmtree, scratch)
         utils = types.SimpleNamespace(INSTALL_DIR=pathlib.Path("/opt/cache/camoufox"))
         with mock.patch.dict(os.environ, {"TMPDIR": scratch}):
