@@ -26,8 +26,8 @@ docker run --rm -p 8000:8000 -e MCP_AUTH_TOKEN=change-me ghcr.io/dapperdivers/mc
 - `/healthz` answers `ok` without a token, for probes.
 - `PORT` changes the listen port (default 8000).
 - Runs as uid 65534 with a read-only root filesystem. Only `web-browser` needs a writable
-  path: `/tmp` (an `emptyDir`), where Firefox keeps its throwaway profile; `HOME` and
-  `TMPDIR` point there. The other servers need none.
+  path: `/tmp` (an `emptyDir`); everything it writes is under it (see web-browser below).
+  The other servers need none.
 
 Each server stays its own Deployment in the cluster, with its own secret and network
 policy, so one server's network access and credentials are never shared with another.
@@ -110,7 +110,13 @@ ID); the GSA key is free from <https://api.data.gov/signup>.
 
 ### web-browser
 
-No variables. Writable path: `/tmp`, for an `emptyDir` (Firefox's throwaway profile).
+No variables. Writable path: `/tmp`, for an `emptyDir`; the root filesystem stays read-only
+and nothing is written under `/opt`. What it writes there:
+
+- `/tmp`: `HOME` and `TMPDIR`. Firefox's throwaway profile and Camoufox's `~/.camoufox`.
+- `/tmp/camoufox/fontconfig`: the fontconfig file Camoufox writes at each launch. Camoufox
+  has no setting for that directory, so the server points it under `TMPDIR` and creates it
+  before each launch.
 
 Camoufox, its pinned browser build (the `camoufox` package version pins it) and the system
 libraries Firefox needs are installed in the one image at build time; nothing is downloaded

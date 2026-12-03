@@ -7,8 +7,11 @@
 #   - Listens on 0.0.0.0:8000 (PORT overrides): MCP Streamable HTTP at /mcp, health at /healthz.
 #   - MCP_AUTH_TOKEN is required; every /mcp request must send it as a bearer token.
 #   - Runs as uid/gid 65534 with a read-only root filesystem. Only `web-browser` needs a
-#     writable path: /tmp (HOME and TMPDIR point there), for an emptyDir. Firefox keeps its
-#     throwaway profile there; the rest need no writable path.
+#     writable path: /tmp, for an emptyDir. Everything it writes is under it:
+#       /tmp                        HOME and TMPDIR: Firefox's throwaway profile, ~/.camoufox
+#       /tmp/camoufox/fontconfig    Camoufox's fontconfig file, written at each launch; the
+#                                   server creates the directory before each launch
+#     Nothing is written under /opt. The other servers need no writable path.
 #   - /bin/sh exists, for a debugging shell (`command: ["/bin/sh"]` replaces the entrypoint).
 #
 # To move to a new Python: change the tag and the digest together, then let CI run the
@@ -55,8 +58,10 @@ RUN apt-get update \
 RUN python3 -m playwright install-deps firefox \
  && rm -rf /var/lib/apt/lists/* \
  && camoufox fetch \
- && mkdir -p /opt/cache/camoufox/fontconfig \
+ && rm -rf /opt/cache/camoufox/fontconfig \
  && chmod -R a+rX /opt/cache
+# Camoufox writes a fontconfig file at each launch; the server sends it to
+# $TMPDIR/camoufox/fontconfig (see web_browser._writable_fontconfig), never into /opt.
 ENV HOME=/tmp
 
 WORKDIR /app

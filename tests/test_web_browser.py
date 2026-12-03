@@ -8,12 +8,16 @@ skipped elsewhere.
 """
 
 import asyncio
+import glob
 import http.server
 import importlib.util
 import os
+import pathlib
+import shutil
 import tempfile
 import threading
 import time
+import types
 import unittest
 from unittest import mock
 
@@ -372,6 +376,18 @@ class Policy(unittest.TestCase):
         self.assertEqual(wb.b85decode_314("VE"), b"a")
         self.assertEqual(wb.b85decode_314("0"), b"")  # a lone last character: no bytes, no error
 
+    def test_fontconfig_goes_under_tmpdir_and_is_created(self):
+        scratch = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, scratch)
+        utils = types.SimpleNamespace(INSTALL_DIR=pathlib.Path("/opt/cache/camoufox"))
+        with mock.patch.dict(os.environ, {"TMPDIR": scratch}):
+            target = wb._writable_fontconfig(utils)
+        self.assertEqual(target, os.path.join(scratch, "camoufox", "fontconfig"))
+        self.assertTrue(os.path.isdir(target))
+        self.assertEqual(utils.INSTALL_DIR / "fontconfig", pathlib.Path(target))
+        with mock.patch.dict(os.environ, {"TMPDIR": ""}):
+            self.assertEqual(wb.fontconfig_dir(), "/tmp/camoufox/fontconfig")
+
     def test_text_is_data(self):
         self.assertEqual(wb.clean("a\x00b​c\r\nd\t e\n\n\n\nf"), "abc\nd e\n\nf")
 
@@ -462,6 +478,8 @@ class RealBrowser(unittest.TestCase):
     def _check(self):
         result = asyncio.run(wb.read(f"{self.outer_url}/page"))
         self.assertEqual(result.get("title"), "Fixture", result)
+        # Camoufox wrote its fontconfig file where the server sent it, not into /opt.
+        self.assertTrue(glob.glob(os.path.join(wb.fontconfig_dir(), "fonts-*.conf")), wb.fontconfig_dir())
         self.assertIn("Visible words", result["text"])
         self.assertNotIn("hidden words", result["text"])
         self.assertGreaterEqual(result.get("blocked_requests", 0), 1, result)

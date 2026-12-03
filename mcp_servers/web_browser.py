@@ -20,6 +20,7 @@ Protection, in the order it applies:
 """
 
 import asyncio
+import os
 import ipaddress
 import re
 import socket
@@ -238,6 +239,27 @@ def b85decode_314(b):
     return bytes(out[: len(out) - padding] if padding else out)
 
 
+def fontconfig_dir():
+    """Where Camoufox writes its fontconfig file: $TMPDIR/camoufox/fontconfig (TMPDIR
+    defaults to /tmp, the pod's emptyDir). Read at each launch."""
+    return os.path.join(os.environ.get("TMPDIR") or "/tmp", "camoufox", "fontconfig")
+
+
+def _writable_fontconfig(utils):
+    """Camoufox 0.5 writes fonts-<hash>.conf into <user cache>/camoufox/fontconfig at every
+    launch; in the image that cache is the read-only /opt/cache, and the library has no
+    setting or variable for that directory alone. In camoufox.utils, INSTALL_DIR names only
+    that directory's parent (the browser itself is found through camoufox.pkgman), so
+    pointing it under TMPDIR moves the file and nothing else. The directory is created here
+    because an emptyDir starts empty."""
+    from pathlib import Path
+
+    target = fontconfig_dir()
+    os.makedirs(target, mode=0o700, exist_ok=True)
+    utils.INSTALL_DIR = Path(target).parent
+    return target
+
+
 async def launch_browser():
     """An async context manager for a fresh headless Camoufox. Imported here so the other
     servers, and this one's tests, never need the browser."""
@@ -246,8 +268,10 @@ async def launch_browser():
 
     if sys.version_info >= (3, 15):  # only this server's process; see b85decode_314
         base64.b85decode = b85decode_314
+    import camoufox.utils
     from camoufox.async_api import AsyncCamoufox
 
+    _writable_fontconfig(camoufox.utils)
     return AsyncCamoufox(headless=True, telemetry=False, firefox_user_prefs=FIREFOX_PREFS)
 
 
