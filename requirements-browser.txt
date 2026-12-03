@@ -1,2 +1,2 @@
 # web-browser: Camoufox's launcher (Playwright underneath); the version pins the browser build.
-camoufox==0.5.7
+camoufox==0.5.9
