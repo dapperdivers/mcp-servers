@@ -41,6 +41,12 @@ RUN python3 -c "from skyfield.api import Loader; Loader('/opt/skyfield', verbose
 ENV XDG_CACHE_HOME=/opt/cache \
     CAMOUFOX_TELEMETRY=0 \
     DO_NOT_TRACK=1
+COPY requirements-browser.txt /tmp/requirements-browser.txt
+RUN pip install --no-cache-dir --disable-pip-version-check --root-user-action=ignore --no-deps \
+        -r /tmp/requirements-browser.txt
+RUN pip install --no-cache-dir --disable-pip-version-check --root-user-action=ignore \
+        -r /tmp/requirements-browser.txt \
+ && rm -f /tmp/requirements-browser.txt
 RUN python3 -m playwright install-deps firefox \
  && rm -rf /var/lib/apt/lists/* \
  && camoufox fetch \
