@@ -1,2 +1,5 @@
 # web-browser: Camoufox's launcher (Playwright underneath); the version pins the browser build.
 camoufox==0.5.7
+# Playwright 1.62 with this browser build never calls route handlers (page or context), so
+# the request guard would see nothing: pinned to the version Camoufox's notes say works.
+playwright==1.60.0
