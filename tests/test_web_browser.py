@@ -1,8 +1,9 @@
 """web-browser: the address check, the request policy, one page at a time and the limits.
 
-Most tests run against a fake browser that drives the server's own route handler the way
-Playwright does (every request, each redirect hop included, goes through it), so they need
-neither Camoufox nor a network. RealBrowser starts Camoufox for real against fixtures on
+Most tests run against a fake browser that sends every request (each redirect hop
+included) through the server's own FilterProxy, the way Firefox does with the proxy
+preferences, and treats a 403 from it as blocked; the proxy's upstream connection is faked,
+so they need neither Camoufox nor a network. RealBrowser starts Camoufox for real against fixtures on
 this machine's loopback; it runs where Camoufox is installed (the image, in CI) and is
 skipped elsewhere.
 """
@@ -19,6 +20,7 @@ import threading
 import time
 import types
 import unittest
+import urllib.parse
 from unittest import mock
 
 from mcp_servers import web_browser as wb
@@ -117,18 +119,6 @@ class FakeRequest:
         self.redirected_from = redirected_from
 
 
-class FakeRoute:
-    def __init__(self, request):
-        self.request = request
-        self.outcome = None
-
-    async def continue_(self):
-        self.outcome = "continued"
-
-    async def abort(self, code=None):
-        self.outcome = "aborted"
-
-
 class FakeResponse:
     def __init__(self, request, status, headers):
         self.request, self.status, self.headers = request, status, headers
@@ -150,10 +140,20 @@ class FakePage:
         self.listeners.append(handler)
 
     async def _request(self, request):
-        route = FakeRoute(request)
-        await self.context.handler(route)
-        self.context.browser.network.append((request.url, route.outcome))
-        return route.outcome == "continued"
+        parts = urllib.parse.urlsplit(request.url)
+        outcome = "continued"
+        if parts.scheme in ("http", "https"):
+            port = parts.port or (443 if parts.scheme == "https" else 80)
+            prefs = self.context.browser.proxy_prefs
+            reader, writer = await asyncio.open_connection("127.0.0.1", prefs["network.proxy.ssl_port"])
+            writer.write(f"CONNECT {parts.netloc.rsplit('@', 1)[-1].split(':')[0]}:{port} HTTP/1.1\r\n\r\n".encode())
+            await writer.drain()
+            answer = await asyncio.wait_for(reader.read(), timeout=5)
+            writer.close()
+            if answer.startswith(b"HTTP/1.1 403"):
+                outcome = "aborted"
+        self.context.browser.network.append((request.url, outcome))
+        return outcome == "continued"
 
     async def goto(self, url, wait_until=None, timeout=None):
         self.context.browser.timeouts.append(timeout)
@@ -194,11 +194,7 @@ class FakePage:
 class FakeContext:
     def __init__(self, browser, options):
         self.browser, self.options = browser, options
-        self.handler = None
         self.closed = False
-
-    async def route(self, pattern, handler):
-        self.handler = handler
 
     async def new_page(self):
         return FakePage(self)
@@ -249,11 +245,17 @@ def read(url, browser, **kwargs):
     return asyncio.run(go())
 
 
+async def no_upstream(address, port):
+    """The proxy's upstream connection, faked: it would have connected; the test stops it."""
+    raise OSError("upstream faked in tests")
+
+
 class Policy(Annotated):
     def setUp(self):
-        patcher = mock.patch.object(wb, "resolve", fake_resolve)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        for name, value in (("resolve", fake_resolve), ("_open_upstream", no_upstream)):
+            patcher = mock.patch.object(wb, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         wb._slot = asyncio.Lock()
 
     def test_reads_a_public_page_and_blocks_the_pages_own_inward_requests(self):
@@ -413,7 +415,126 @@ class Policy(Annotated):
         self.assertTrue(prefs["network.proxy.allow_hijacking_localhost"])
         self.assertFalse(prefs["network.proxy.failover_direct"])
 
-    def test_proxy_refuses_inward_and_forwards_public(self):
+    def test_text_is_data(self):
+        self.assertEqual(wb.clean("a\x00b​c\r\nd\t e\n\n\n\nf"), "abc\nd e\n\nf")
+
+
+PROXY_DNS = {
+    "public.example": [PUBLIC],
+    "v6.example": ["2606:4700::6810:84e5"],
+    "private.example": ["10.0.0.5"],
+    "private172.example": ["172.16.0.1"],
+    "private192.example": ["192.168.1.1"],
+    "loopback.example": ["127.0.0.1"],
+    "loopback6.example": ["::1"],
+    "linklocal.example": ["169.254.10.1"],
+    "linklocal6.example": ["fe80::1"],
+    "cgnat.example": ["100.64.0.1"],
+    "metadata.example": ["169.254.169.254"],
+    "mapped.example": ["::ffff:10.0.0.1"],
+    "mapped-loopback.example": ["::ffff:127.0.0.1"],
+    "mixed.example": [PUBLIC, "192.168.1.1"],
+    "mixed-late.example": ["8.8.8.8", PUBLIC, "10.0.0.5"],
+}
+
+
+class Proxy(Annotated):
+    """FilterProxy alone, with resolve and its upstream connection patched."""
+
+    def ask(self, request):
+        connections = []
+
+        async def upstream(address, port):
+            connections.append((address, port))
+            raise OSError("upstream faked in tests")
+
+        def resolve(host):
+            if host not in PROXY_DNS:
+                raise socket_error()
+            return PROXY_DNS[host]
+
+        async def go():
+            guard = wb.Guard()
+            async with wb.FilterProxy(guard) as proxy:
+                reader, writer = await asyncio.open_connection("127.0.0.1", proxy.port)
+                writer.write(request.encode())
+                await writer.drain()
+                answer = await asyncio.wait_for(reader.read(), timeout=5)
+                writer.close()
+            return guard, answer
+
+        with mock.patch.object(wb, "resolve", resolve), mock.patch.object(wb, "_open_upstream", upstream):
+            guard, answer = asyncio.run(go())
+        return guard, answer, connections
+
+    def assert_refused(self, request):
+        guard, answer, connections = self.ask(request)
+        self.assertTrue(answer.startswith(b"HTTP/1.1 403"), answer)
+        self.assertEqual(connections, [])
+        self.assertEqual(len(guard.refused), 1)
+
+    def test_public_address_passes_and_the_checked_address_is_connected_to(self):
+        for request, expected in [
+            ("CONNECT public.example:443 HTTP/1.1\r\n\r\n", (PUBLIC, 443)),
+            ("GET http://public.example/a?b=1 HTTP/1.1\r\nHost: public.example\r\n\r\n", (PUBLIC, 80)),
+            ("CONNECT v6.example:443 HTTP/1.1\r\n\r\n", ("2606:4700::6810:84e5", 443)),
+            (f"CONNECT {PUBLIC}:443 HTTP/1.1\r\n\r\n", (PUBLIC, 443)),
+        ]:
+            with self.subTest(request=request.split("\r\n")[0]):
+                guard, answer, connections = self.ask(request)
+                self.assertEqual(connections, [expected])
+                self.assertEqual(guard.refused, [])
+                self.assertNotIn(b"403", answer)
+
+    def test_non_public_addresses_are_refused(self):
+        hosts = [h for h in PROXY_DNS if h not in ("public.example", "v6.example")]
+        for host in hosts + ["10.0.0.5", "127.0.0.1", "169.254.169.254", "[::1]", "[::ffff:a00:1]"]:
+            for request in (f"CONNECT {host}:443 HTTP/1.1\r\n\r\n",
+                            f"GET http://{host}/ HTTP/1.1\r\nHost: {host}\r\n\r\n"):
+                with self.subTest(request=request.split("\r\n")[0]):
+                    self.assert_refused(request)
+
+    def test_only_ports_80_and_443(self):
+        for request in ("CONNECT public.example:8443 HTTP/1.1\r\n\r\n",
+                        "CONNECT public.example:22 HTTP/1.1\r\n\r\n",
+                        "GET http://public.example:8080/ HTTP/1.1\r\nHost: public.example\r\n\r\n"):
+            with self.subTest(request=request.split("\r\n")[0]):
+                self.assert_refused(request)
+
+    def test_unresolvable_and_non_http_are_refused(self):
+        self.assert_refused("CONNECT nowhere.example:443 HTTP/1.1\r\n\r\n")
+        guard, answer, connections = self.ask("GET ftp://public.example/ HTTP/1.1\r\n\r\n")
+        self.assertEqual(connections, [])
+        self.assertNotIn(b"200", answer)
+
+    def test_the_checked_address_is_used_without_resolving_again(self):
+        answers = iter([[PUBLIC], ["10.0.0.5"]])
+        calls = []
+
+        def flipping(host):
+            calls.append(host)
+            return next(answers)
+
+        connections = []
+
+        async def upstream(address, port):
+            connections.append((address, port))
+            raise OSError("upstream faked in tests")
+
+        async def go():
+            async with wb.FilterProxy(wb.Guard()) as proxy:
+                reader, writer = await asyncio.open_connection("127.0.0.1", proxy.port)
+                writer.write(b"CONNECT rebind.example:443 HTTP/1.1\r\n\r\n")
+                await writer.drain()
+                await asyncio.wait_for(reader.read(), timeout=5)
+                writer.close()
+
+        with mock.patch.object(wb, "resolve", flipping), mock.patch.object(wb, "_open_upstream", upstream):
+            asyncio.run(go())
+        self.assertEqual(calls, ["rebind.example"])
+        self.assertEqual(connections, [(PUBLIC, 443)])
+
+    def test_real_connections_on_loopback(self):
         hits = []
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -451,7 +572,9 @@ class Policy(Annotated):
                     writer.close()
             return guard, answers
 
-        with mock.patch.object(wb, "address_allowed", lambda ip: ip == "127.0.0.1" or real(ip)):
+        ports = wb.PROXY_PORTS | {srv.server_address[1] for srv in servers}
+        with mock.patch.object(wb, "address_allowed", lambda ip: ip == "127.0.0.1" or real(ip)), \
+                mock.patch.object(wb, "PROXY_PORTS", ports):
             guard, answers = asyncio.run(go())
         self.assertIn(b"200", answers[0].split(b"\r\n")[0])
         self.assertTrue(answers[0].endswith(b"ok"))
@@ -460,8 +583,20 @@ class Policy(Annotated):
         self.assertEqual(hits, [("127.0.0.1", "/x?y=1")])
         self.assertEqual(len(guard.refused), 2)
 
-    def test_text_is_data(self):
-        self.assertEqual(wb.clean("a\x00b​c\r\nd\t e\n\n\n\nf"), "abc\nd e\n\nf")
+    def test_firefox_preferences_close_the_ways_round_the_proxy(self):
+        prefs = {**wb.FIREFOX_PREFS, **wb.FilterProxy(wb.Guard()).prefs()}
+        for name, value in {
+            "network.proxy.allow_hijacking_localhost": True,
+            "network.proxy.no_proxies_on": "",
+            "network.trr.mode": 5,
+            "network.dns.disablePrefetch": True,
+            "network.http.http3.enable": False,
+            "media.peerconnection.enabled": False,
+            "network.prefetch-next": False,
+            "network.predictor.enabled": False,
+            "network.proxy.failover_direct": False,
+        }.items():
+            self.assertEqual(prefs[name], value, name)
 
 
 class Tools(Annotated):
@@ -534,9 +669,13 @@ class RealBrowser(Annotated):
             self.addCleanup(srv.shutdown)
         real = wb.address_allowed
         # Only for this test: 127.0.0.1 counts as public. 127.0.0.2 stays refused.
-        patcher = mock.patch.object(wb, "address_allowed", lambda ip: ip == "127.0.0.1" or real(ip))
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        # The fixtures listen on ephemeral ports, so those two ports are allowed too: 127.0.0.2
+        # must be refused for its address, not its port.
+        ports = wb.PROXY_PORTS | {self.inner.server_address[1], self.outer.server_address[1]}
+        for patcher in (mock.patch.object(wb, "address_allowed", lambda ip: ip == "127.0.0.1" or real(ip)),
+                        mock.patch.object(wb, "PROXY_PORTS", ports)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
         wb._slot = asyncio.Lock()
 
     def test_reads_a_page_and_nothing_reaches_inward(self):
@@ -549,21 +688,24 @@ class RealBrowser(Annotated):
 
     def _check(self):
         seen = []
-        real_on_route = wb.Guard.on_route
+        real_refused = wb.Guard.__init__
 
-        async def on_route(guard, route):
-            seen.append(route.request.url)
-            await real_on_route(guard, route)
+        def recording_init(guard, *args, **kwargs):
+            real_refused(guard, *args, **kwargs)
+            seen.append(guard)
 
-        with mock.patch.object(wb.Guard, "on_route", on_route):
+        with mock.patch.object(wb.Guard, "__init__", recording_init):
             result = asyncio.run(wb.read(f"{self.outer_url}/page"))
-        self.assertEqual(self.inner_hits, [], {"routed": seen, "result": result})
+        refused = [url for guard in seen for url, _ in guard.refused]
+        self.assertEqual(self.inner_hits, [], {"refused": refused, "result": result})
         self.assertEqual(result.get("title"), "Fixture", result)
         # Camoufox wrote its fontconfig file where the server sent it, not into /opt.
         self.assertTrue(glob.glob(os.path.join(wb.fontconfig_dir(), "fonts-*.conf")), wb.fontconfig_dir())
         self.assertIn("Visible words", result["text"])
         self.assertNotIn("hidden words", result["text"])
-        self.assertGreaterEqual(result.get("blocked_requests", 0), 1, {"routed": seen, "result": result})
+        # img, fetch and the script's img: each one refused by the proxy (Firefox may retry).
+        self.assertGreaterEqual(result.get("blocked_requests", 0), 1, {"refused": refused, "result": result})
+        self.assertTrue(all("127.0.0.2" in url for url in refused), refused)
         redirected = asyncio.run(wb.read(f"{self.outer_url}/redirect"))
         self.assertIn("error", redirected)
         self.assertNotIn("SECRET", str(redirected))

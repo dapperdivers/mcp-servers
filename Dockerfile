@@ -12,6 +12,10 @@
 #       /tmp/camoufox/fontconfig    Camoufox's fontconfig file, written at each launch; the
 #                                   server creates the directory before each launch
 #     Nothing is written under /opt. The other servers need no writable path.
+#   - web-browser's address guard is its own forward proxy on 127.0.0.1 (an ephemeral port,
+#     one per call), which Firefox is forced through: ports 80/443 only, every resolved
+#     address must be public, and it connects to the address it checked. The cluster's
+#     network policy is the second layer.
 #   - /bin/sh exists, for a debugging shell (`command: ["/bin/sh"]` replaces the entrypoint).
 #
 # To move to a new Python: change the tag and the digest together, then let CI run the
