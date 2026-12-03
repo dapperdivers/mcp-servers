@@ -223,7 +223,8 @@ class FakeBrowser:
             async def __aexit__(self, *exc):
                 browser.open -= 1
 
-        async def launch():
+        async def launch(proxy_prefs):
+            browser.proxy_prefs = proxy_prefs
             return Launch()
 
         return launch
@@ -388,6 +389,64 @@ class Policy(unittest.TestCase):
         with mock.patch.dict(os.environ, {"TMPDIR": ""}):
             self.assertEqual(wb.fontconfig_dir(), "/tmp/camoufox/fontconfig")
 
+    def test_the_browser_is_sent_through_the_proxy_with_no_way_around_it(self):
+        browser = FakeBrowser()
+        read("https://public.example/", browser)
+        prefs = browser.proxy_prefs
+        self.assertEqual(prefs["network.proxy.type"], 1)
+        self.assertEqual(prefs["network.proxy.http"], "127.0.0.1")
+        self.assertEqual(prefs["network.proxy.ssl"], "127.0.0.1")
+        self.assertEqual(prefs["network.proxy.no_proxies_on"], "")
+        self.assertTrue(prefs["network.proxy.allow_hijacking_localhost"])
+        self.assertFalse(prefs["network.proxy.failover_direct"])
+
+    def test_proxy_refuses_inward_and_forwards_public(self):
+        hits = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                hits.append((self.server.server_address[0], self.path))
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            def log_message(self, *args):
+                pass
+
+        servers = []
+        for host in ("127.0.0.1", "127.0.0.2"):
+            srv = http.server.ThreadingHTTPServer((host, 0), Handler)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            self.addCleanup(srv.server_close)
+            self.addCleanup(srv.shutdown)
+            servers.append(srv)
+        real = wb.address_allowed
+
+        async def go():
+            guard = wb.Guard()
+            async with wb.FilterProxy(guard) as proxy:
+                answers = []
+                for srv, verb in ((servers[0], "GET"), (servers[1], "GET"), (servers[1], "CONNECT")):
+                    reader, writer = await asyncio.open_connection("127.0.0.1", proxy.port)
+                    authority = f"127.0.0.{1 if srv is servers[0] else 2}:{srv.server_address[1]}"
+                    target = authority if verb == "CONNECT" else f"http://{authority}/x?y=1"
+                    writer.write(f"{verb} {target} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: keep-alive\r\n\r\n".encode())
+                    await writer.drain()
+                    answers.append(await asyncio.wait_for(reader.read(), timeout=5))
+                    writer.close()
+            return guard, answers
+
+        with mock.patch.object(wb, "address_allowed", lambda ip: ip == "127.0.0.1" or real(ip)):
+            guard, answers = asyncio.run(go())
+        self.assertIn(b"200", answers[0].split(b"\r\n")[0])
+        self.assertTrue(answers[0].endswith(b"ok"))
+        self.assertIn(b"403", answers[1])
+        self.assertIn(b"403", answers[2])
+        self.assertEqual(hits, [("127.0.0.1", "/x?y=1")])
+        self.assertEqual(len(guard.refused), 2)
+
     def test_text_is_data(self):
         self.assertEqual(wb.clean("a\x00b​c\r\nd\t e\n\n\n\nf"), "abc\nd e\n\nf")
 
@@ -485,30 +544,6 @@ class RealBrowser(unittest.TestCase):
 
         with mock.patch.object(wb.Guard, "on_route", on_route):
             result = asyncio.run(wb.read(f"{self.outer_url}/page"))
-        if not seen:
-            # Diagnosis: does page-level routing fire, and which versions are these?
-            import importlib.metadata as md
-
-            async def probe():
-                page_seen = []
-                async with await wb.launch_browser() as browser:
-                    page = await browser.new_page()
-
-                    async def handler(route):
-                        page_seen.append(route.request.url)
-                        await route.continue_()
-
-                    await page.route("**/*", handler)
-                    await page.goto(f"{self.outer_url}/page")
-                    return page_seen, browser.version
-
-            try:
-                page_seen, browser_version = asyncio.run(probe())
-            except Exception as error:  # noqa: BLE001
-                page_seen, browser_version = repr(error), "?"
-            print("::error title=RouteProbe::" + repr({
-                "playwright": md.version("playwright"), "camoufox": md.version("camoufox"),
-                "browser": browser_version, "page_route_saw": page_seen}), flush=True)
         self.assertEqual(self.inner_hits, [], {"routed": seen, "result": result})
         self.assertEqual(result.get("title"), "Fixture", result)
         # Camoufox wrote its fontconfig file where the server sent it, not into /opt.

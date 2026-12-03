@@ -52,7 +52,6 @@ FIREFOX_PREFS = {
     "browser.places.speculativeConnect.enabled": False,
     "dom.serviceWorkers.enabled": False,
     "beacon.enabled": False,
-    "network.proxy.type": 0,
 }
 
 # Carrier-grade NAT; Python's is_global already excludes it, listed to say so plainly.
@@ -129,6 +128,139 @@ def _is_ip(host):
 
 async def check_url_async(url):
     return await asyncio.get_running_loop().run_in_executor(None, check_url, url)
+
+
+# The enforcement point. Playwright's request routing (Guard.on_route) is not called by this
+# Camoufox build (CI showed no handler call, not even for the page itself), so every request
+# the browser makes goes through this proxy instead. It is set in Firefox's own preferences
+# for each launch, with no fallback to a direct connection and no exceptions for loopback.
+# For each request it resolves the host, refuses unless every address is public, and connects
+# to the address it checked, so a second DNS answer cannot point the browser inward.
+PROXY_HEAD_LIMIT = 64 * 1024
+
+
+async def _resolve_checked(host):
+    """The address to connect to for host, or raises Refused."""
+    if not host:
+        raise Refused("the request has no host")
+    if _is_ip(host):
+        addresses = [host]
+    else:
+        try:
+            addresses = await asyncio.get_running_loop().run_in_executor(None, resolve, host)
+        except (OSError, UnicodeError):
+            raise Refused(f"the host {host!r} could not be resolved") from None
+    if not addresses:
+        raise Refused(f"the host {host!r} could not be resolved")
+    for address in addresses:
+        if not address_allowed(address):
+            raise Refused(f"the host {host!r} resolves to a non-public address; only public addresses are read")
+    return addresses[0]
+
+
+def _split_host_port(authority, default_port):
+    parts = urllib.parse.urlsplit("//" + authority)
+    return parts.hostname, parts.port or default_port
+
+
+async def _pipe(reader, writer):
+    try:
+        while data := await reader.read(65536):
+            writer.write(data)
+            await writer.drain()
+    except (ConnectionError, OSError):
+        pass
+    finally:
+        try:
+            writer.close()
+        except (ConnectionError, OSError):
+            pass
+
+
+class FilterProxy:
+    """An HTTP proxy on 127.0.0.1 for one call: CONNECT for https, absolute-form requests
+    for http. Refusals go into the call's Guard."""
+
+    def __init__(self, guard):
+        self.guard = guard
+        self.server = None
+        self.port = None
+
+    async def __aenter__(self):
+        self.server = await asyncio.start_server(self._handle, "127.0.0.1", 0, limit=PROXY_HEAD_LIMIT)
+        self.port = self.server.sockets[0].getsockname()[1]
+        return self
+
+    async def __aexit__(self, *exc):
+        self.server.close()
+        try:
+            await asyncio.wait_for(self.server.wait_closed(), timeout=2)
+        except TimeoutError:
+            pass
+
+    def prefs(self):
+        return {
+            "network.proxy.type": 1,
+            "network.proxy.http": "127.0.0.1",
+            "network.proxy.http_port": self.port,
+            "network.proxy.ssl": "127.0.0.1",
+            "network.proxy.ssl_port": self.port,
+            "network.proxy.share_proxy_settings": False,
+            "network.proxy.socks": "",
+            "network.proxy.no_proxies_on": "",
+            "network.proxy.allow_hijacking_localhost": True,
+            "network.proxy.failover_direct": False,
+            "network.trr.mode": 5,  # no DNS over HTTPS: the proxy resolves every host
+        }
+
+    async def _handle(self, client_reader, client_writer):
+        upstream_writer = None
+        try:
+            head = await client_reader.readuntil(b"\r\n\r\n")
+            request_line, _, rest = head.partition(b"\r\n")
+            method, target, version = request_line.decode("latin-1").split(" ", 2)
+            if method.upper() == "CONNECT":
+                host, port = _split_host_port(target, 443)
+                url = f"https://{target}/"
+            else:
+                parts = urllib.parse.urlsplit(target)
+                if parts.scheme != "http":
+                    raise Refused("only http and https are read")
+                host, port = parts.hostname, parts.port or 80
+                url = target
+            try:
+                address = await _resolve_checked(host)
+            except Refused as refusal:
+                self.guard.refused.append((url, str(refusal)))
+                client_writer.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                await client_writer.drain()
+                return
+            upstream_reader, upstream_writer = await asyncio.wait_for(
+                asyncio.open_connection(address, port), timeout=NAVIGATION_TIMEOUT
+            )
+            if method.upper() == "CONNECT":
+                client_writer.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                await client_writer.drain()
+            else:
+                path = urllib.parse.urlunsplit(("", "", parts.path or "/", parts.query, ""))
+                headers = [
+                    line for line in rest.split(b"\r\n")
+                    if line and not line.lower().startswith(b"proxy-")
+                ]
+                upstream_writer.write(
+                    f"{method} {path} {version}\r\n".encode("latin-1") + b"\r\n".join(headers) + b"\r\n\r\n"
+                )
+                await upstream_writer.drain()
+            await asyncio.gather(_pipe(client_reader, upstream_writer), _pipe(upstream_reader, client_writer))
+        except (Refused, ValueError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, OSError, TimeoutError):
+            pass
+        finally:
+            for writer in (client_writer, upstream_writer):
+                if writer is not None:
+                    try:
+                        writer.close()
+                    except (ConnectionError, OSError):
+                        pass
 
 
 def clean(text):
@@ -260,7 +392,7 @@ def _writable_fontconfig(utils):
     return target
 
 
-async def launch_browser():
+async def launch_browser(proxy_prefs):
     """An async context manager for a fresh headless Camoufox. Imported here so the other
     servers, and this one's tests, never need the browser."""
     import base64
@@ -272,7 +404,7 @@ async def launch_browser():
     from camoufox.async_api import AsyncCamoufox
 
     _writable_fontconfig(camoufox.utils)
-    return AsyncCamoufox(headless=True, firefox_user_prefs=FIREFOX_PREFS)
+    return AsyncCamoufox(headless=True, firefox_user_prefs={**FIREFOX_PREFS, **proxy_prefs})
 
 
 async def _load(browser, url, guard):
@@ -328,8 +460,9 @@ async def read(url, max_length=DEFAULT_MAX_LENGTH, start_index=0, launcher=launc
     guard = Guard()
     try:
         async with asyncio.timeout(TOTAL_TIMEOUT):
-            async with await launcher() as browser:
-                final_url, status, title, text, has_password = await _load(browser, url, guard)
+            async with FilterProxy(guard) as proxy:
+                async with await launcher(proxy.prefs()) as browser:
+                    final_url, status, title, text, has_password = await _load(browser, url, guard)
     except Refused as refusal:
         return {"error": f"refused: {refusal}"}
     except TimeoutError:
