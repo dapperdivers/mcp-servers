@@ -7,9 +7,10 @@ clicking or typing, no forms, no screenshots, no downloads, nothing kept between
 
 Protection, in the order it applies:
   - Public addresses only. The URL's host must resolve only to public addresses. Every
-    request the browser makes (each redirect hop and every request of the page's own) passes
-    through the same check in a route handler and is aborted when it fails; WebSockets,
-    WebRTC, service workers, prefetching and speculative connections are switched off.
+    request the browser makes (each redirect hop and every request of the page's own) goes
+    through FilterProxy, which checks the host's addresses and connects only to the address
+    it checked; WebSockets, WebRTC, service workers, prefetching and speculative connections
+    are switched off.
     The cluster's network policy is the second layer.
   - A fresh browser for every call, with one fresh context, closed afterwards.
   - One page at a time: calls queue on a lock and give up after QUEUE_WAIT seconds.
@@ -40,7 +41,7 @@ QUEUE_WAIT = 90  # seconds a call waits for the one browser slot before it is re
 MAX_RESPONSE_BYTES = 10 * 1024 * 1024  # any one response, and all of a page's together x4
 MAX_PAGE_BYTES = 4 * MAX_RESPONSE_BYTES
 
-# Firefox preferences that close the paths a route handler cannot see.
+# Firefox preferences that close the paths a proxy would not see.
 FIREFOX_PREFS = {
     "media.peerconnection.enabled": False,  # WebRTC
     "network.websocket.enabled": False,
@@ -310,8 +311,9 @@ def wall_note(final_url, title, text, has_password_field):
 
 
 class Guard:
-    """The per-call request policy, used by the browser's route handler. Records what it
-    refused and counts bytes, so the call can say why a page is missing parts."""
+    """The per-call request record. FilterProxy adds its refusals here, as does the route
+    handler (kept as a second check; this Camoufox build does not call it). Counts bytes,
+    so the call can say why a page is missing parts."""
 
     def __init__(self, check=check_url_async):
         self.check = check

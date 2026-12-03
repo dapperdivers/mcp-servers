@@ -137,14 +137,17 @@ server runs without it.
   sessions kept between calls.
 - **Public addresses only.** A URL whose host resolves to any private, loopback,
   link-local, carrier-grade NAT, multicast, reserved or metadata address (IPv4 inside IPv6
-  included) is refused before a browser starts. Every request the browser makes goes
-  through the same check in a route handler and is aborted when it fails: each redirect
-  hop, and every request the page itself makes (images, scripts, `fetch`). The redirect
-  chain and the final URL are checked again after loading. WebSockets, WebRTC, service
-  workers, DNS prefetching and speculative connections are switched off, since a route
-  handler cannot see them. The answer says how many requests were blocked. The cluster's
-  network policy is the second layer, not the only one: the browser resolves names itself,
-  so a host that changes its address between the check and the request is caught there.
+  included) is refused before a browser starts. Every request the browser makes then goes
+  through a filtering proxy the server runs on 127.0.0.1 for that call, set in Firefox's
+  own preferences with no direct fallback and no exception for loopback: each redirect
+  hop, and every request the page itself makes (images, scripts, `fetch`). The proxy
+  resolves the host, refuses (403) unless every address is public, and connects to the
+  address it checked, so a host that changes its address between the check and the
+  connection cannot point the browser inward. Playwright's request routing is not used for
+  this: CI showed this Camoufox build never calls a route handler. The redirect chain and
+  the final URL are checked again after loading. WebSockets, WebRTC, service workers, DNS
+  prefetching, DNS over HTTPS and speculative connections are switched off. The answer says
+  how many requests were blocked. The cluster's network policy is the second layer.
 - **A fresh browser for every call**, with one fresh context, closed afterwards. Nothing
   persists.
 - **One page at a time.** Calls queue; a call that has waited 90 seconds for the browser is
