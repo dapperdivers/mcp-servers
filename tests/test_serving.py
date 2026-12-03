@@ -1,6 +1,7 @@
 """Every server, started for real on a local port: health check, the token check, tools/list."""
 
 import json
+import os
 import socket
 import threading
 import time
@@ -19,7 +20,10 @@ EXPECTED_TOOLS = {
     "deals": {"ebay_item", "ebay_search", "gsa_auctions_search"},
     "weather": {"night_sky", "weather_outlook"},
     "web-fetch": {"fetch"},
+    "web-search": {"search"},
 }
+# web-search refuses to start without its SearXNG; nothing here sends it a request.
+os.environ.setdefault("SEARXNG_URL", "http://searxng.invalid:8080")
 
 
 def free_port():
