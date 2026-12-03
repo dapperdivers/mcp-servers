@@ -55,6 +55,7 @@ RUN apt-get update \
 RUN python3 -m playwright install-deps firefox \
  && rm -rf /var/lib/apt/lists/* \
  && camoufox fetch \
+ && mkdir -p /opt/cache/camoufox/fontconfig \
  && chmod -R a+rX /opt/cache
 ENV HOME=/tmp
 
