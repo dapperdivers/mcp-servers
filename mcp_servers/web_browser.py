@@ -212,9 +212,40 @@ class Guard:
             self.too_large = f"the page's responses add up to more than {MAX_PAGE_BYTES} bytes"
 
 
+_B85 = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~"
+_B85_VALUE = {c: n for n, c in enumerate(_B85)}
+
+
+def b85decode_314(b):
+    """base64.b85decode as Python 3.14 and earlier had it: a short last group is padded,
+    not refused. fpgen (Camoufox's fingerprint generator) relies on that, and Python 3.15's
+    decoder raises "Incomplete Base85 group" instead."""
+    if isinstance(b, str):
+        b = b.encode("ascii")
+    b = bytes(b)
+    padding = (-len(b)) % 5
+    b += b"~" * padding
+    out = bytearray()
+    for i in range(0, len(b), 5):
+        acc = 0
+        for c in b[i : i + 5]:
+            if c not in _B85_VALUE:
+                raise ValueError(f"bad base85 character at position {i}")
+            acc = acc * 85 + _B85_VALUE[c]
+        if acc > 0xFFFFFFFF:
+            raise ValueError(f"base85 overflow in hunk starting at byte {i}")
+        out += acc.to_bytes(4, "big")
+    return bytes(out[: len(out) - padding] if padding else out)
+
+
 async def launch_browser():
     """An async context manager for a fresh headless Camoufox. Imported here so the other
     servers, and this one's tests, never need the browser."""
+    import base64
+    import sys
+
+    if sys.version_info >= (3, 15):  # only this server's process; see b85decode_314
+        base64.b85decode = b85decode_314
     from camoufox.async_api import AsyncCamoufox
 
     return AsyncCamoufox(headless=True, telemetry=False, firefox_user_prefs=FIREFOX_PREFS)

@@ -362,6 +362,16 @@ class Policy(unittest.TestCase):
         self.assertIn("CAPTCHA", read("https://public.example/captcha", browser)["note"])
         self.assertIn("login wall", read("https://public.example/login", browser)["note"])
 
+    def test_base85_as_python_314_decodes_it(self):
+        import base64
+
+        for data in (b"", b"a", b"ab", b"abc", b"abcd", b"abcde", bytes(range(256))):
+            encoded = base64.b85encode(data)
+            self.assertEqual(wb.b85decode_314(encoded), data)
+            self.assertEqual(wb.b85decode_314(encoded.decode()), data)
+        self.assertEqual(wb.b85decode_314("VE"), b"a")
+        self.assertEqual(wb.b85decode_314("0"), b"")  # a lone last character: no bytes, no error
+
     def test_text_is_data(self):
         self.assertEqual(wb.clean("a\x00b​c\r\nd\t e\n\n\n\nf"), "abc\nd e\n\nf")
 
@@ -450,16 +460,6 @@ class RealBrowser(unittest.TestCase):
             raise
 
     def _check(self):
-        async def launch_only():
-            async with await wb.launch_browser() as browser:
-                return browser
-
-        try:
-            asyncio.run(launch_only())
-        except Exception:
-            import traceback
-
-            print("::error title=Launch::" + traceback.format_exc()[-3000:].replace("\n", "%0A"), flush=True)
         result = asyncio.run(wb.read(f"{self.outer_url}/page"))
         self.assertEqual(result.get("title"), "Fixture", result)
         self.assertIn("Visible words", result["text"])
