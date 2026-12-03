@@ -1,4 +1,5 @@
 *
 !requirements.txt
+!requirements-browser.txt
 !mcp_servers/
 **/__pycache__/
