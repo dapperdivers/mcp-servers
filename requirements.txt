@@ -6,3 +6,5 @@ skyfield==1.55
 tzdata==2026.6
 # web-fetch: the upstream fetch server, wrapped by mcp_servers/web_fetch.py.
 mcp-server-fetch==2026.11.27
+# web-browser: Camoufox's launcher (Playwright underneath); the version pins the browser build.
+camoufox==0.5.7

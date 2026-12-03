@@ -25,7 +25,9 @@ docker run --rm -p 8000:8000 -e MCP_AUTH_TOKEN=change-me ghcr.io/dapperdivers/mc
   `Authorization: Bearer $MCP_AUTH_TOKEN`; the server refuses to start without the variable.
 - `/healthz` answers `ok` without a token, for probes.
 - `PORT` changes the listen port (default 8000).
-- Runs as uid 65534 with a read-only root filesystem and needs no writable path.
+- Runs as uid 65534 with a read-only root filesystem. Only `web-browser` needs a writable
+  path: `/tmp` (an `emptyDir`), where Firefox keeps its throwaway profile; `HOME` and
+  `TMPDIR` point there. The other servers need none.
 
 Each server stays its own Deployment in the cluster, with its own secret and network
 policy, so one server's network access and credentials are never shared with another.
@@ -108,8 +110,14 @@ ID); the GSA key is free from <https://api.data.gov/signup>.
 
 ### web-browser
 
-No variables. Camoufox and its browser are installed in the image at build time (see the
-`Dockerfile` header); nothing is downloaded at run time.
+No variables. Writable path: `/tmp`, for an `emptyDir` (Firefox's throwaway profile).
+
+Camoufox, its pinned browser build (the `camoufox` package version pins it) and the system
+libraries Firefox needs are installed in the one image at build time; nothing is downloaded
+at run time and Camoufox's telemetry is off. One image, not a second: CI builds, tests and
+publishes this image, so the browser is tested in the image it runs from; the cost is a
+larger image for every server. Firefox's own sandbox does not start under gVisor, so this
+server runs without it.
 
 - **`read_page`** takes `url` (`http` or `https`), `max_length` (characters of text to
   return, default 5000, at most 100000) and `start_index` (where to continue in a long

@@ -6,7 +6,9 @@
 #   - The argument is a server name from mcp_servers/__main__.py.
 #   - Listens on 0.0.0.0:8000 (PORT overrides): MCP Streamable HTTP at /mcp, health at /healthz.
 #   - MCP_AUTH_TOKEN is required; every /mcp request must send it as a bearer token.
-#   - Runs as uid/gid 65534 with a read-only root filesystem; needs no writable path.
+#   - Runs as uid/gid 65534 with a read-only root filesystem. Only `web-browser` needs a
+#     writable path: /tmp (HOME and TMPDIR point there), for an emptyDir. Firefox keeps its
+#     throwaway profile there; the rest need no writable path.
 #   - /bin/sh exists, for a debugging shell (`command: ["/bin/sh"]` replaces the entrypoint).
 #
 # To move to a new Python: change the tag and the digest together, then let CI run the
@@ -29,6 +31,21 @@ RUN pip install --no-cache-dir --disable-pip-version-check --root-user-action=ig
 ENV SKYFIELD_DATA=/opt/skyfield
 RUN python3 -c "from skyfield.api import Loader; Loader('/opt/skyfield', verbose=False)('de421.bsp')" \
  && echo "a20a7139da04cbc462454634918e9a9ca69127044e2cc9d4f9c16e238d2deedc  /opt/skyfield/de421.bsp" | sha256sum -c -
+
+# web-browser: Camoufox (a Firefox build) and the system libraries Firefox needs. The
+# camoufox package version pins the one browser build released with it (its
+# camoufox_pin/browser-pin.json); `camoufox fetch` installs that build and fpgen's pinned
+# model here, so nothing is downloaded at run time. One image rather than a second one: CI
+# builds, tests and publishes this image, so the browser server is tested in the image it
+# runs from. Telemetry is off by environment as well as per launch.
+ENV XDG_CACHE_HOME=/opt/cache \
+    CAMOUFOX_TELEMETRY=0 \
+    DO_NOT_TRACK=1
+RUN python3 -m playwright install-deps firefox \
+ && rm -rf /var/lib/apt/lists/* \
+ && camoufox fetch \
+ && chmod -R a+rX /opt/cache
+ENV HOME=/tmp
 
 WORKDIR /app
 COPY mcp_servers/ /app/mcp_servers/

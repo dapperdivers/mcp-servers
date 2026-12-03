@@ -10,6 +10,8 @@ skipped elsewhere.
 import asyncio
 import http.server
 import importlib.util
+import os
+import tempfile
 import threading
 import time
 import unittest
@@ -378,6 +380,13 @@ class RealBrowser(unittest.TestCase):
     public internet and 127.0.0.2 for an inward address. Nothing may reach 127.0.0.2."""
 
     def setUp(self):
+        # The pod mounts an emptyDir at /tmp. CI runs the suite with a read-only root and no
+        # /tmp mount, so Firefox's profile goes to Docker's /dev/shm tmpfs there instead.
+        if not os.access("/tmp", os.W_OK):
+            scratch = tempfile.mkdtemp(dir="/dev/shm")
+            env = mock.patch.dict(os.environ, {"HOME": scratch, "TMPDIR": scratch})
+            env.start()
+            self.addCleanup(env.stop)
         self.inner_hits = []
         hits = self.inner_hits
 
