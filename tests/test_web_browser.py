@@ -476,13 +476,22 @@ class RealBrowser(unittest.TestCase):
             raise
 
     def _check(self):
-        result = asyncio.run(wb.read(f"{self.outer_url}/page"))
+        seen = []
+        real_on_route = wb.Guard.on_route
+
+        async def on_route(guard, route):
+            seen.append(route.request.url)
+            await real_on_route(guard, route)
+
+        with mock.patch.object(wb.Guard, "on_route", on_route):
+            result = asyncio.run(wb.read(f"{self.outer_url}/page"))
+        self.assertEqual(self.inner_hits, [], {"routed": seen, "result": result})
         self.assertEqual(result.get("title"), "Fixture", result)
         # Camoufox wrote its fontconfig file where the server sent it, not into /opt.
         self.assertTrue(glob.glob(os.path.join(wb.fontconfig_dir(), "fonts-*.conf")), wb.fontconfig_dir())
         self.assertIn("Visible words", result["text"])
         self.assertNotIn("hidden words", result["text"])
-        self.assertGreaterEqual(result.get("blocked_requests", 0), 1, result)
+        self.assertGreaterEqual(result.get("blocked_requests", 0), 1, {"routed": seen, "result": result})
         redirected = asyncio.run(wb.read(f"{self.outer_url}/redirect"))
         self.assertIn("error", redirected)
         self.assertNotIn("SECRET", str(redirected))
