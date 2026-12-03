@@ -9,7 +9,7 @@ Protection, in the order it applies:
   - Public addresses only. The URL's host must resolve only to public addresses. Every
     request the browser makes (each redirect hop and every request of the page's own) goes
     through FilterProxy, which checks the host's addresses and connects only to the address
-    it checked; WebSockets, WebRTC, service workers, prefetching and speculative connections
+    it checked, on ports 80 and 443 only; HTTP/3, WebSockets, WebRTC, service workers, prefetching and speculative connections
     are switched off.
     The cluster's network policy is the second layer.
   - A fresh browser for every call, with one fresh context, closed afterwards.
@@ -45,6 +45,7 @@ MAX_PAGE_BYTES = 4 * MAX_RESPONSE_BYTES
 FIREFOX_PREFS = {
     "media.peerconnection.enabled": False,  # WebRTC
     "network.websocket.enabled": False,
+    "network.http.http3.enable": False,  # QUIC is UDP and would not use an HTTP proxy
     "network.dns.disablePrefetch": True,
     "network.dns.disablePrefetchFromHTTPS": True,
     "network.prefetch-next": False,
@@ -131,13 +132,20 @@ async def check_url_async(url):
     return await asyncio.get_running_loop().run_in_executor(None, check_url, url)
 
 
-# The enforcement point. Playwright's request routing (Guard.on_route) is not called by this
-# Camoufox build (CI showed no handler call, not even for the page itself), so every request
+# The enforcement point. Playwright's request routing is not called by this Camoufox build
+# (CI showed no handler call, not even for the page itself), so it is not used; every request
 # the browser makes goes through this proxy instead. It is set in Firefox's own preferences
 # for each launch, with no fallback to a direct connection and no exceptions for loopback.
 # For each request it resolves the host, refuses unless every address is public, and connects
-# to the address it checked, so a second DNS answer cannot point the browser inward.
+# to the address it checked, so a second DNS answer cannot point the browser inward. Only
+# ports 80 and 443.
 PROXY_HEAD_LIMIT = 64 * 1024
+PROXY_PORTS = frozenset({80, 443})  # the only ports the proxy connects to
+
+
+async def _open_upstream(address, port):
+    """The one place the proxy opens a connection: to the address it checked."""
+    return await asyncio.open_connection(address, port)
 
 
 async def _resolve_checked(host):
@@ -230,6 +238,8 @@ class FilterProxy:
                 host, port = parts.hostname, parts.port or 80
                 url = target
             try:
+                if port not in PROXY_PORTS:
+                    raise Refused(f"port {port} is not read; only 80 and 443")
                 address = await _resolve_checked(host)
             except Refused as refusal:
                 self.guard.refused.append((url, str(refusal)))
@@ -237,7 +247,7 @@ class FilterProxy:
                 await client_writer.drain()
                 return
             upstream_reader, upstream_writer = await asyncio.wait_for(
-                asyncio.open_connection(address, port), timeout=NAVIGATION_TIMEOUT
+                _open_upstream(address, port), timeout=NAVIGATION_TIMEOUT
             )
             if method.upper() == "CONNECT":
                 client_writer.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
@@ -311,29 +321,14 @@ def wall_note(final_url, title, text, has_password_field):
 
 
 class Guard:
-    """The per-call request record. FilterProxy adds its refusals here, as does the route
-    handler (kept as a second check; this Camoufox build does not call it). Counts bytes,
-    so the call can say why a page is missing parts."""
+    """The per-call request record. FilterProxy adds its refusals here. Counts bytes, so
+    the call can say why a page is missing parts."""
 
     def __init__(self, check=check_url_async):
         self.check = check
         self.refused = []
         self.bytes = 0
         self.too_large = None
-
-    async def on_route(self, route):
-        url = route.request.url
-        scheme = urllib.parse.urlsplit(url).scheme
-        if scheme in ("data", "blob", "about"):
-            await route.continue_()
-            return
-        try:
-            await self.check(url)
-        except Refused as refusal:
-            self.refused.append((url, str(refusal)))
-            await route.abort("blockedbyclient")
-            return
-        await route.continue_()
 
     def on_response(self, response):
         try:
@@ -413,7 +408,6 @@ async def _load(browser, url, guard):
     """Opens url in a fresh context of `browser`; returns final URL, title, text, note."""
     context = await browser.new_context(accept_downloads=False, service_workers="block", java_script_enabled=True)
     try:
-        await context.route("**/*", guard.on_route)
         page = await context.new_page()
         page.on("response", guard.on_response)
         response = await page.goto(url, wait_until="load", timeout=NAVIGATION_TIMEOUT * 1000)
@@ -426,8 +420,8 @@ async def _load(browser, url, guard):
         if guard.too_large:
             raise Refused(f"the page was not read: {guard.too_large}")
         final_url = page.url
-        # Every hop of the redirect chain went through the route handler; check them again
-        # here so a hop that slipped past it still fails the call.
+        # Every hop of the redirect chain went through the proxy; check them again here so
+        # an inward hop fails the call even if the proxy's 403 did not.
         hops = []
         request = response.request if response is not None else None
         while request is not None:
