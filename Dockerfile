@@ -42,11 +42,16 @@ ENV XDG_CACHE_HOME=/opt/cache \
     CAMOUFOX_TELEMETRY=0 \
     DO_NOT_TRACK=1
 COPY requirements-browser.txt /tmp/requirements-browser.txt
-RUN pip install --no-cache-dir --disable-pip-version-check --root-user-action=ignore --no-deps \
-        -r /tmp/requirements-browser.txt
-RUN pip install --no-cache-dir --disable-pip-version-check --root-user-action=ignore \
+RUN pip download --no-cache-dir --disable-pip-version-check --only-binary=:all: --no-deps -d /tmp/wheels orjson \
+ && rm -rf /tmp/wheels
+# Some of Camoufox's dependencies (greenlet, for Playwright) have no wheel for this Python
+# yet: a C compiler builds them here and is removed in the same step.
+RUN apt-get update \
+ && apt-get install --yes --no-install-recommends gcc libc6-dev \
+ && pip install --no-cache-dir --disable-pip-version-check --root-user-action=ignore \
         -r /tmp/requirements-browser.txt \
- && rm -f /tmp/requirements-browser.txt
+ && apt-get purge --yes --auto-remove gcc libc6-dev \
+ && rm -rf /var/lib/apt/lists/* /tmp/requirements-browser.txt
 RUN python3 -m playwright install-deps firefox \
  && rm -rf /var/lib/apt/lists/* \
  && camoufox fetch \
