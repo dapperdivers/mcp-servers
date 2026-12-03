@@ -40,7 +40,8 @@ RUN python3 -c "from skyfield.api import Loader; Loader('/opt/skyfield', verbose
 # camoufox_pin/browser-pin.json); `camoufox fetch` installs that build and fpgen's pinned
 # model here, so nothing is downloaded at run time. One image rather than a second one: CI
 # builds, tests and publishes this image, so the browser server is tested in the image it
-# runs from. Telemetry is off by environment as well as per launch.
+# runs from. Camoufox 0.5.7 has no telemetry; the variables keep it off if a later version
+# adds it (newer versions read CAMOUFOX_TELEMETRY).
 ENV XDG_CACHE_HOME=/opt/cache \
     CAMOUFOX_TELEMETRY=0 \
     DO_NOT_TRACK=1

@@ -120,7 +120,8 @@ and nothing is written under `/opt`. What it writes there:
 
 Camoufox, its pinned browser build (the `camoufox` package version pins it) and the system
 libraries Firefox needs are installed in the one image at build time; nothing is downloaded
-at run time and Camoufox's telemetry is off. One image, not a second: CI builds, tests and
+at run time (Camoufox 0.5.7 sends no telemetry; `CAMOUFOX_TELEMETRY=0` keeps it off in
+later versions). One image, not a second: CI builds, tests and
 publishes this image, so the browser is tested in the image it runs from; the cost is a
 larger image for every server. Firefox's own sandbox does not start under gVisor, so this
 server runs without it.

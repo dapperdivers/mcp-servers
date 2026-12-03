@@ -272,7 +272,7 @@ async def launch_browser():
     from camoufox.async_api import AsyncCamoufox
 
     _writable_fontconfig(camoufox.utils)
-    return AsyncCamoufox(headless=True, telemetry=False, firefox_user_prefs=FIREFOX_PREFS)
+    return AsyncCamoufox(headless=True, firefox_user_prefs=FIREFOX_PREFS)
 
 
 async def _load(browser, url, guard):
