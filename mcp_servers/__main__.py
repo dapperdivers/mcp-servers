@@ -15,6 +15,7 @@ SERVERS = {
     "deals": ("deals", "Hardware prices: live eBay US listings and active GSA Auctions surplus lots."),
     "weather": ("weather", "US forecast, alerts and tonight's sky for a point (NWS, Skyfield)."),
     "web-fetch": ("web_fetch", "Read a public web page as Markdown (upstream mcp-server-fetch)."),
+    "web-search": ("web_search", "Search the web through the cluster's SearXNG (needs SEARXNG_URL)."),
 }
 
 
@@ -26,7 +27,7 @@ def load(name):
 
 def usage():
     lines = ["usage: python -m mcp_servers <server>", "", "servers:"]
-    lines += [f"  {name:<10} {text}" for name, (_, text) in sorted(SERVERS.items())]
+    lines += [f"  {name:<11} {text}" for name, (_, text) in sorted(SERVERS.items())]
     return "\n".join(lines)
 
 

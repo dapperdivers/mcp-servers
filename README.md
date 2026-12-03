@@ -10,6 +10,7 @@ which server runs.
 | `deals`     | `ebay_search`, `ebay_item`, `gsa_auctions_search` | Live eBay US listings and auctions, and one listing in full (eBay Browse API); active federal surplus lots (GSA Auctions API). |
 | `weather`   | `weather_outlook`, `night_sky`                    | US forecast and alerts for a point; tonight's sky (moon, planets, ISS passes, clouds).                            |
 | `web-fetch` | `fetch`                                           | Any public web page, returned as Markdown (the upstream `mcp-server-fetch`, unchanged).                          |
+| `web-search` | `search`                                         | Web search results (title, URL, snippet, engines) from the cluster's own SearXNG.                                |
 
 Every server here is read-only.
 
@@ -118,6 +119,25 @@ back. HTML is extracted with the pure-Python extractor (the image has no Node.js
 
 - Network: any public address on 80 and 443. Give the pod a network policy that excludes the
   cluster and LAN ranges as a second layer.
+
+### web-search
+
+| Variable      | Needed for | Without it                                     |
+| ------------- | ---------- | ---------------------------------------------- |
+| `SEARXNG_URL` | everything | The server refuses to start and says why.      |
+
+- **`search`** takes `query`, `category` (`general`, the default, `it`, `science` or
+  `news`, sent to SearXNG as `categories`), `max_results` (1 to 20, default 8) and an
+  optional `time_range` (`day`, `month` or `year`). It returns each result's title, URL,
+  snippet (cut at 300 characters) and the engines that found it, then the engines SearXNG
+  reported as unresponsive, so a thin answer can be told from a broken engine.
+- Titles and snippets are untrusted web text: control and formatting characters are
+  stripped and they are returned as data.
+- A timeout, an HTTP error, a redirect or a body that is not SearXNG's JSON comes back as
+  a short `error`, never a traceback.
+- Network: only `SEARXNG_URL` (e.g. `http://searxng.selfhosted.svc.cluster.local:8080`). No
+  parameter can change the host and redirects are refused, not followed. SearXNG's JSON
+  output format must be enabled (`search.formats` includes `json`).
 
 ## Adding a server
 
