@@ -7,9 +7,10 @@ clicking or typing, no forms, no screenshots, no downloads, nothing kept between
 
 Protection, in the order it applies:
   - Public addresses only. The URL's host must resolve only to public addresses. Every
-    request the browser makes (each redirect hop and every request of the page's own) passes
-    through the same check in a route handler and is aborted when it fails; WebSockets,
-    WebRTC, service workers, prefetching and speculative connections are switched off.
+    request the browser makes (each redirect hop and every request of the page's own) goes
+    through FilterProxy, which checks the host's addresses and connects only to the address
+    it checked; WebSockets, WebRTC, service workers, prefetching and speculative connections
+    are switched off.
     The cluster's network policy is the second layer.
   - A fresh browser for every call, with one fresh context, closed afterwards.
   - One page at a time: calls queue on a lock and give up after QUEUE_WAIT seconds.
@@ -20,6 +21,7 @@ Protection, in the order it applies:
 """
 
 import asyncio
+import os
 import ipaddress
 import re
 import socket
@@ -39,7 +41,7 @@ QUEUE_WAIT = 90  # seconds a call waits for the one browser slot before it is re
 MAX_RESPONSE_BYTES = 10 * 1024 * 1024  # any one response, and all of a page's together x4
 MAX_PAGE_BYTES = 4 * MAX_RESPONSE_BYTES
 
-# Firefox preferences that close the paths a route handler cannot see.
+# Firefox preferences that close the paths a proxy would not see.
 FIREFOX_PREFS = {
     "media.peerconnection.enabled": False,  # WebRTC
     "network.websocket.enabled": False,
@@ -51,7 +53,6 @@ FIREFOX_PREFS = {
     "browser.places.speculativeConnect.enabled": False,
     "dom.serviceWorkers.enabled": False,
     "beacon.enabled": False,
-    "network.proxy.type": 0,
 }
 
 # Carrier-grade NAT; Python's is_global already excludes it, listed to say so plainly.
@@ -130,6 +131,139 @@ async def check_url_async(url):
     return await asyncio.get_running_loop().run_in_executor(None, check_url, url)
 
 
+# The enforcement point. Playwright's request routing (Guard.on_route) is not called by this
+# Camoufox build (CI showed no handler call, not even for the page itself), so every request
+# the browser makes goes through this proxy instead. It is set in Firefox's own preferences
+# for each launch, with no fallback to a direct connection and no exceptions for loopback.
+# For each request it resolves the host, refuses unless every address is public, and connects
+# to the address it checked, so a second DNS answer cannot point the browser inward.
+PROXY_HEAD_LIMIT = 64 * 1024
+
+
+async def _resolve_checked(host):
+    """The address to connect to for host, or raises Refused."""
+    if not host:
+        raise Refused("the request has no host")
+    if _is_ip(host):
+        addresses = [host]
+    else:
+        try:
+            addresses = await asyncio.get_running_loop().run_in_executor(None, resolve, host)
+        except (OSError, UnicodeError):
+            raise Refused(f"the host {host!r} could not be resolved") from None
+    if not addresses:
+        raise Refused(f"the host {host!r} could not be resolved")
+    for address in addresses:
+        if not address_allowed(address):
+            raise Refused(f"the host {host!r} resolves to a non-public address; only public addresses are read")
+    return addresses[0]
+
+
+def _split_host_port(authority, default_port):
+    parts = urllib.parse.urlsplit("//" + authority)
+    return parts.hostname, parts.port or default_port
+
+
+async def _pipe(reader, writer):
+    try:
+        while data := await reader.read(65536):
+            writer.write(data)
+            await writer.drain()
+    except (ConnectionError, OSError):
+        pass
+    finally:
+        try:
+            writer.close()
+        except (ConnectionError, OSError):
+            pass
+
+
+class FilterProxy:
+    """An HTTP proxy on 127.0.0.1 for one call: CONNECT for https, absolute-form requests
+    for http. Refusals go into the call's Guard."""
+
+    def __init__(self, guard):
+        self.guard = guard
+        self.server = None
+        self.port = None
+
+    async def __aenter__(self):
+        self.server = await asyncio.start_server(self._handle, "127.0.0.1", 0, limit=PROXY_HEAD_LIMIT)
+        self.port = self.server.sockets[0].getsockname()[1]
+        return self
+
+    async def __aexit__(self, *exc):
+        self.server.close()
+        try:
+            await asyncio.wait_for(self.server.wait_closed(), timeout=2)
+        except TimeoutError:
+            pass
+
+    def prefs(self):
+        return {
+            "network.proxy.type": 1,
+            "network.proxy.http": "127.0.0.1",
+            "network.proxy.http_port": self.port,
+            "network.proxy.ssl": "127.0.0.1",
+            "network.proxy.ssl_port": self.port,
+            "network.proxy.share_proxy_settings": False,
+            "network.proxy.socks": "",
+            "network.proxy.no_proxies_on": "",
+            "network.proxy.allow_hijacking_localhost": True,
+            "network.proxy.failover_direct": False,
+            "network.trr.mode": 5,  # no DNS over HTTPS: the proxy resolves every host
+        }
+
+    async def _handle(self, client_reader, client_writer):
+        upstream_writer = None
+        try:
+            head = await client_reader.readuntil(b"\r\n\r\n")
+            request_line, _, rest = head.partition(b"\r\n")
+            method, target, version = request_line.decode("latin-1").split(" ", 2)
+            if method.upper() == "CONNECT":
+                host, port = _split_host_port(target, 443)
+                url = f"https://{target}/"
+            else:
+                parts = urllib.parse.urlsplit(target)
+                if parts.scheme != "http":
+                    raise Refused("only http and https are read")
+                host, port = parts.hostname, parts.port or 80
+                url = target
+            try:
+                address = await _resolve_checked(host)
+            except Refused as refusal:
+                self.guard.refused.append((url, str(refusal)))
+                client_writer.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                await client_writer.drain()
+                return
+            upstream_reader, upstream_writer = await asyncio.wait_for(
+                asyncio.open_connection(address, port), timeout=NAVIGATION_TIMEOUT
+            )
+            if method.upper() == "CONNECT":
+                client_writer.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                await client_writer.drain()
+            else:
+                path = urllib.parse.urlunsplit(("", "", parts.path or "/", parts.query, ""))
+                headers = [
+                    line for line in rest.split(b"\r\n")
+                    if line and not line.lower().startswith(b"proxy-")
+                ]
+                upstream_writer.write(
+                    f"{method} {path} {version}\r\n".encode("latin-1") + b"\r\n".join(headers) + b"\r\n\r\n"
+                )
+                await upstream_writer.drain()
+            await asyncio.gather(_pipe(client_reader, upstream_writer), _pipe(upstream_reader, client_writer))
+        except (Refused, ValueError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, OSError, TimeoutError):
+            pass
+        finally:
+            for writer in (client_writer, upstream_writer):
+                if writer is not None:
+                    try:
+                        writer.close()
+                    except (ConnectionError, OSError):
+                        pass
+
+
 def clean(text):
     """Untrusted page text: control and format characters removed (newlines and tabs kept),
     runs of spaces and of blank lines collapsed."""
@@ -177,8 +311,9 @@ def wall_note(final_url, title, text, has_password_field):
 
 
 class Guard:
-    """The per-call request policy, used by the browser's route handler. Records what it
-    refused and counts bytes, so the call can say why a page is missing parts."""
+    """The per-call request record. FilterProxy adds its refusals here, as does the route
+    handler (kept as a second check; this Camoufox build does not call it). Counts bytes,
+    so the call can say why a page is missing parts."""
 
     def __init__(self, check=check_url_async):
         self.check = check
@@ -212,12 +347,66 @@ class Guard:
             self.too_large = f"the page's responses add up to more than {MAX_PAGE_BYTES} bytes"
 
 
-async def launch_browser():
+_B85 = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~"
+_B85_VALUE = {c: n for n, c in enumerate(_B85)}
+
+
+def b85decode_314(b):
+    """base64.b85decode as Python 3.14 and earlier had it: a short last group is padded,
+    not refused. fpgen (Camoufox's fingerprint generator) relies on that, and Python 3.15's
+    decoder raises "Incomplete Base85 group" instead."""
+    if isinstance(b, str):
+        b = b.encode("ascii")
+    b = bytes(b)
+    padding = (-len(b)) % 5
+    b += b"~" * padding
+    out = bytearray()
+    for i in range(0, len(b), 5):
+        acc = 0
+        for c in b[i : i + 5]:
+            if c not in _B85_VALUE:
+                raise ValueError(f"bad base85 character at position {i}")
+            acc = acc * 85 + _B85_VALUE[c]
+        if acc > 0xFFFFFFFF:
+            raise ValueError(f"base85 overflow in hunk starting at byte {i}")
+        out += acc.to_bytes(4, "big")
+    return bytes(out[: len(out) - padding] if padding else out)
+
+
+def fontconfig_dir():
+    """Where Camoufox writes its fontconfig file: $TMPDIR/camoufox/fontconfig (TMPDIR
+    defaults to /tmp, the pod's emptyDir). Read at each launch."""
+    return os.path.join(os.environ.get("TMPDIR") or "/tmp", "camoufox", "fontconfig")
+
+
+def _writable_fontconfig(utils):
+    """Camoufox 0.5 writes fonts-<hash>.conf into <user cache>/camoufox/fontconfig at every
+    launch; in the image that cache is the read-only /opt/cache, and the library has no
+    setting or variable for that directory alone. In camoufox.utils, INSTALL_DIR names only
+    that directory's parent (the browser itself is found through camoufox.pkgman), so
+    pointing it under TMPDIR moves the file and nothing else. The directory is created here
+    because an emptyDir starts empty."""
+    from pathlib import Path
+
+    target = fontconfig_dir()
+    os.makedirs(target, mode=0o700, exist_ok=True)
+    utils.INSTALL_DIR = Path(target).parent
+    return target
+
+
+async def launch_browser(proxy_prefs):
     """An async context manager for a fresh headless Camoufox. Imported here so the other
     servers, and this one's tests, never need the browser."""
+    import base64
+    import sys
+
+    if sys.version_info >= (3, 15):  # only this server's process; see b85decode_314
+        base64.b85decode = b85decode_314
+    import camoufox.utils
     from camoufox.async_api import AsyncCamoufox
 
-    return AsyncCamoufox(headless=True, telemetry=False, firefox_user_prefs=FIREFOX_PREFS)
+    _writable_fontconfig(camoufox.utils)
+    return AsyncCamoufox(headless=True, firefox_user_prefs={**FIREFOX_PREFS, **proxy_prefs})
 
 
 async def _load(browser, url, guard):
@@ -273,8 +462,9 @@ async def read(url, max_length=DEFAULT_MAX_LENGTH, start_index=0, launcher=launc
     guard = Guard()
     try:
         async with asyncio.timeout(TOTAL_TIMEOUT):
-            async with await launcher() as browser:
-                final_url, status, title, text, has_password = await _load(browser, url, guard)
+            async with FilterProxy(guard) as proxy:
+                async with await launcher(proxy.prefs()) as browser:
+                    final_url, status, title, text, has_password = await _load(browser, url, guard)
     except Refused as refusal:
         return {"error": f"refused: {refusal}"}
     except TimeoutError:
@@ -284,7 +474,7 @@ async def read(url, max_length=DEFAULT_MAX_LENGTH, start_index=0, launcher=launc
             return {"error": f"timed out: the page did not load within {NAVIGATION_TIMEOUT} seconds"}
         if guard.refused and url == guard.refused[0][0]:
             return {"error": f"refused: {guard.refused[0][1]}"}
-        return {"error": f"the page could not be loaded: {one_line(failure, 200)}"}
+        return {"error": f"the page could not be loaded: {type(failure).__name__}: {one_line(failure, 300)}"}
     finally:
         _slot.release()
 

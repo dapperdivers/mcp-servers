@@ -25,7 +25,9 @@ docker run --rm -p 8000:8000 -e MCP_AUTH_TOKEN=change-me ghcr.io/dapperdivers/mc
   `Authorization: Bearer $MCP_AUTH_TOKEN`; the server refuses to start without the variable.
 - `/healthz` answers `ok` without a token, for probes.
 - `PORT` changes the listen port (default 8000).
-- Runs as uid 65534 with a read-only root filesystem and needs no writable path.
+- Runs as uid 65534 with a read-only root filesystem. Only `web-browser` needs a writable
+  path: `/tmp` (an `emptyDir`); everything it writes is under it (see web-browser below).
+  The other servers need none.
 
 Each server stays its own Deployment in the cluster, with its own secret and network
 policy, so one server's network access and credentials are never shared with another.
@@ -108,8 +110,21 @@ ID); the GSA key is free from <https://api.data.gov/signup>.
 
 ### web-browser
 
-No variables. Camoufox and its browser are installed in the image at build time (see the
-`Dockerfile` header); nothing is downloaded at run time.
+No variables. Writable path: `/tmp`, for an `emptyDir`; the root filesystem stays read-only
+and nothing is written under `/opt`. What it writes there:
+
+- `/tmp`: `HOME` and `TMPDIR`. Firefox's throwaway profile and Camoufox's `~/.camoufox`.
+- `/tmp/camoufox/fontconfig`: the fontconfig file Camoufox writes at each launch. Camoufox
+  has no setting for that directory, so the server points it under `TMPDIR` and creates it
+  before each launch.
+
+Camoufox, its pinned browser build (the `camoufox` package version pins it) and the system
+libraries Firefox needs are installed in the one image at build time; nothing is downloaded
+at run time (Camoufox 0.5.7 sends no telemetry; `CAMOUFOX_TELEMETRY=0` keeps it off in
+later versions). One image, not a second: CI builds, tests and
+publishes this image, so the browser is tested in the image it runs from; the cost is a
+larger image for every server. Firefox's own sandbox does not start under gVisor, so this
+server runs without it.
 
 - **`read_page`** takes `url` (`http` or `https`), `max_length` (characters of text to
   return, default 5000, at most 100000) and `start_index` (where to continue in a long
@@ -122,14 +137,17 @@ No variables. Camoufox and its browser are installed in the image at build time 
   sessions kept between calls.
 - **Public addresses only.** A URL whose host resolves to any private, loopback,
   link-local, carrier-grade NAT, multicast, reserved or metadata address (IPv4 inside IPv6
-  included) is refused before a browser starts. Every request the browser makes goes
-  through the same check in a route handler and is aborted when it fails: each redirect
-  hop, and every request the page itself makes (images, scripts, `fetch`). The redirect
-  chain and the final URL are checked again after loading. WebSockets, WebRTC, service
-  workers, DNS prefetching and speculative connections are switched off, since a route
-  handler cannot see them. The answer says how many requests were blocked. The cluster's
-  network policy is the second layer, not the only one: the browser resolves names itself,
-  so a host that changes its address between the check and the request is caught there.
+  included) is refused before a browser starts. Every request the browser makes then goes
+  through a filtering proxy the server runs on 127.0.0.1 for that call, set in Firefox's
+  own preferences with no direct fallback and no exception for loopback: each redirect
+  hop, and every request the page itself makes (images, scripts, `fetch`). The proxy
+  resolves the host, refuses (403) unless every address is public, and connects to the
+  address it checked, so a host that changes its address between the check and the
+  connection cannot point the browser inward. Playwright's request routing is not used for
+  this: CI showed this Camoufox build never calls a route handler. The redirect chain and
+  the final URL are checked again after loading. WebSockets, WebRTC, service workers, DNS
+  prefetching, DNS over HTTPS and speculative connections are switched off. The answer says
+  how many requests were blocked. The cluster's network policy is the second layer.
 - **A fresh browser for every call**, with one fresh context, closed afterwards. Nothing
   persists.
 - **One page at a time.** Calls queue; a call that has waited 90 seconds for the browser is

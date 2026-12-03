@@ -8,10 +8,16 @@ skipped elsewhere.
 """
 
 import asyncio
+import glob
 import http.server
 import importlib.util
+import os
+import pathlib
+import shutil
+import tempfile
 import threading
 import time
+import types
 import unittest
 from unittest import mock
 
@@ -39,7 +45,19 @@ def socket_error():
     return socket.gaierror("no such host")
 
 
-class AddressCheck(unittest.TestCase):
+class Annotated(unittest.TestCase):
+    """Prints each failure as a CI annotation (::error::), readable without the job log."""
+
+    def run(self, result=None):
+        result = result if result is not None else self.defaultTestResult()
+        before = len(result.failures) + len(result.errors)
+        outcome = super().run(result)
+        for test, trace in (result.failures + result.errors)[before:]:
+            print(f"::error title={test.id()}::" + trace[-1500:].replace("\n", "%0A"), flush=True)
+        return outcome
+
+
+class AddressCheck(Annotated):
     def test_public_and_non_public_addresses(self):
         for ip in (PUBLIC, "8.8.8.8", "2606:4700::6810:84e5"):
             self.assertTrue(wb.address_allowed(ip), ip)
@@ -217,7 +235,8 @@ class FakeBrowser:
             async def __aexit__(self, *exc):
                 browser.open -= 1
 
-        async def launch():
+        async def launch(proxy_prefs):
+            browser.proxy_prefs = proxy_prefs
             return Launch()
 
         return launch
@@ -230,7 +249,7 @@ def read(url, browser, **kwargs):
     return asyncio.run(go())
 
 
-class Policy(unittest.TestCase):
+class Policy(Annotated):
     def setUp(self):
         patcher = mock.patch.object(wb, "resolve", fake_resolve)
         patcher.start()
@@ -360,11 +379,92 @@ class Policy(unittest.TestCase):
         self.assertIn("CAPTCHA", read("https://public.example/captcha", browser)["note"])
         self.assertIn("login wall", read("https://public.example/login", browser)["note"])
 
+    def test_base85_as_python_314_decodes_it(self):
+        import base64
+
+        for data in (b"", b"a", b"ab", b"abc", b"abcd", b"abcde", bytes(range(256))):
+            encoded = base64.b85encode(data)
+            self.assertEqual(wb.b85decode_314(encoded), data)
+            self.assertEqual(wb.b85decode_314(encoded.decode()), data)
+        self.assertEqual(wb.b85decode_314("VE"), b"a")
+        self.assertEqual(wb.b85decode_314("0"), b"")  # a lone last character: no bytes, no error
+
+    def test_fontconfig_goes_under_tmpdir_and_is_created(self):
+        # CI runs the suite with a read-only root and no /tmp mount; /dev/shm is writable there.
+        scratch = tempfile.mkdtemp(dir=None if os.access("/tmp", os.W_OK) else "/dev/shm")
+        self.addCleanup(shutil.rmtree, scratch)
+        utils = types.SimpleNamespace(INSTALL_DIR=pathlib.Path("/opt/cache/camoufox"))
+        with mock.patch.dict(os.environ, {"TMPDIR": scratch}):
+            target = wb._writable_fontconfig(utils)
+        self.assertEqual(target, os.path.join(scratch, "camoufox", "fontconfig"))
+        self.assertTrue(os.path.isdir(target))
+        self.assertEqual(utils.INSTALL_DIR / "fontconfig", pathlib.Path(target))
+        with mock.patch.dict(os.environ, {"TMPDIR": ""}):
+            self.assertEqual(wb.fontconfig_dir(), "/tmp/camoufox/fontconfig")
+
+    def test_the_browser_is_sent_through_the_proxy_with_no_way_around_it(self):
+        browser = FakeBrowser()
+        read("https://public.example/", browser)
+        prefs = browser.proxy_prefs
+        self.assertEqual(prefs["network.proxy.type"], 1)
+        self.assertEqual(prefs["network.proxy.http"], "127.0.0.1")
+        self.assertEqual(prefs["network.proxy.ssl"], "127.0.0.1")
+        self.assertEqual(prefs["network.proxy.no_proxies_on"], "")
+        self.assertTrue(prefs["network.proxy.allow_hijacking_localhost"])
+        self.assertFalse(prefs["network.proxy.failover_direct"])
+
+    def test_proxy_refuses_inward_and_forwards_public(self):
+        hits = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                hits.append((self.server.server_address[0], self.path))
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            def log_message(self, *args):
+                pass
+
+        servers = []
+        for host in ("127.0.0.1", "127.0.0.2"):
+            srv = http.server.ThreadingHTTPServer((host, 0), Handler)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            self.addCleanup(srv.server_close)
+            self.addCleanup(srv.shutdown)
+            servers.append(srv)
+        real = wb.address_allowed
+
+        async def go():
+            guard = wb.Guard()
+            async with wb.FilterProxy(guard) as proxy:
+                answers = []
+                for srv, verb in ((servers[0], "GET"), (servers[1], "GET"), (servers[1], "CONNECT")):
+                    reader, writer = await asyncio.open_connection("127.0.0.1", proxy.port)
+                    authority = f"127.0.0.{1 if srv is servers[0] else 2}:{srv.server_address[1]}"
+                    target = authority if verb == "CONNECT" else f"http://{authority}/x?y=1"
+                    writer.write(f"{verb} {target} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: keep-alive\r\n\r\n".encode())
+                    await writer.drain()
+                    answers.append(await asyncio.wait_for(reader.read(), timeout=5))
+                    writer.close()
+            return guard, answers
+
+        with mock.patch.object(wb, "address_allowed", lambda ip: ip == "127.0.0.1" or real(ip)):
+            guard, answers = asyncio.run(go())
+        self.assertIn(b"200", answers[0].split(b"\r\n")[0])
+        self.assertTrue(answers[0].endswith(b"ok"))
+        self.assertIn(b"403", answers[1])
+        self.assertIn(b"403", answers[2])
+        self.assertEqual(hits, [("127.0.0.1", "/x?y=1")])
+        self.assertEqual(len(guard.refused), 2)
+
     def test_text_is_data(self):
         self.assertEqual(wb.clean("a\x00b​c\r\nd\t e\n\n\n\nf"), "abc\nd e\n\nf")
 
 
-class Tools(unittest.TestCase):
+class Tools(Annotated):
     def test_exactly_one_tool(self):
         tools = asyncio.run(wb.server.list_tools()) if hasattr(wb.server, "list_tools") else None
         if tools is None:
@@ -373,11 +473,18 @@ class Tools(unittest.TestCase):
 
 
 @unittest.skipUnless(importlib.util.find_spec("camoufox"), "Camoufox is not installed (it is in the image)")
-class RealBrowser(unittest.TestCase):
+class RealBrowser(Annotated):
     """Camoufox for real, against two servers on loopback: 127.0.0.1 stands in for the
     public internet and 127.0.0.2 for an inward address. Nothing may reach 127.0.0.2."""
 
     def setUp(self):
+        # The pod mounts an emptyDir at /tmp. CI runs the suite with a read-only root and no
+        # /tmp mount, so Firefox's profile goes to Docker's /dev/shm tmpfs there instead.
+        if not os.access("/tmp", os.W_OK):
+            scratch = tempfile.mkdtemp(dir="/dev/shm")
+            env = mock.patch.dict(os.environ, {"HOME": scratch, "TMPDIR": scratch})
+            env.start()
+            self.addCleanup(env.stop)
         self.inner_hits = []
         hits = self.inner_hits
 
@@ -433,11 +540,30 @@ class RealBrowser(unittest.TestCase):
         wb._slot = asyncio.Lock()
 
     def test_reads_a_page_and_nothing_reaches_inward(self):
-        result = asyncio.run(wb.read(f"{self.outer_url}/page"))
+        try:
+            self._check()
+        except BaseException as failure:
+            # CI shows ::error:: lines as annotations, readable without the job log.
+            print("::error title=RealBrowser::" + repr(failure)[:1500].replace("\n", "%0A"), flush=True)
+            raise
+
+    def _check(self):
+        seen = []
+        real_on_route = wb.Guard.on_route
+
+        async def on_route(guard, route):
+            seen.append(route.request.url)
+            await real_on_route(guard, route)
+
+        with mock.patch.object(wb.Guard, "on_route", on_route):
+            result = asyncio.run(wb.read(f"{self.outer_url}/page"))
+        self.assertEqual(self.inner_hits, [], {"routed": seen, "result": result})
         self.assertEqual(result.get("title"), "Fixture", result)
+        # Camoufox wrote its fontconfig file where the server sent it, not into /opt.
+        self.assertTrue(glob.glob(os.path.join(wb.fontconfig_dir(), "fonts-*.conf")), wb.fontconfig_dir())
         self.assertIn("Visible words", result["text"])
         self.assertNotIn("hidden words", result["text"])
-        self.assertGreaterEqual(result.get("blocked_requests", 0), 1, result)
+        self.assertGreaterEqual(result.get("blocked_requests", 0), 1, {"routed": seen, "result": result})
         redirected = asyncio.run(wb.read(f"{self.outer_url}/redirect"))
         self.assertIn("error", redirected)
         self.assertNotIn("SECRET", str(redirected))
