@@ -450,6 +450,16 @@ class RealBrowser(unittest.TestCase):
             raise
 
     def _check(self):
+        async def launch_only():
+            async with await wb.launch_browser() as browser:
+                return browser
+
+        try:
+            asyncio.run(launch_only())
+        except Exception:
+            import traceback
+
+            print("::error title=Launch::" + traceback.format_exc()[-3000:].replace("\n", "%0A"), flush=True)
         result = asyncio.run(wb.read(f"{self.outer_url}/page"))
         self.assertEqual(result.get("title"), "Fixture", result)
         self.assertIn("Visible words", result["text"])
