@@ -45,7 +45,19 @@ def socket_error():
     return socket.gaierror("no such host")
 
 
-class AddressCheck(unittest.TestCase):
+class Annotated(unittest.TestCase):
+    """Prints each failure as a CI annotation (::error::), readable without the job log."""
+
+    def run(self, result=None):
+        result = result if result is not None else self.defaultTestResult()
+        before = len(result.failures) + len(result.errors)
+        outcome = super().run(result)
+        for test, trace in (result.failures + result.errors)[before:]:
+            print(f"::error title={test.id()}::" + trace[-1500:].replace("\n", "%0A"), flush=True)
+        return outcome
+
+
+class AddressCheck(Annotated):
     def test_public_and_non_public_addresses(self):
         for ip in (PUBLIC, "8.8.8.8", "2606:4700::6810:84e5"):
             self.assertTrue(wb.address_allowed(ip), ip)
@@ -237,7 +249,7 @@ def read(url, browser, **kwargs):
     return asyncio.run(go())
 
 
-class Policy(unittest.TestCase):
+class Policy(Annotated):
     def setUp(self):
         patcher = mock.patch.object(wb, "resolve", fake_resolve)
         patcher.start()
@@ -451,7 +463,7 @@ class Policy(unittest.TestCase):
         self.assertEqual(wb.clean("a\x00b​c\r\nd\t e\n\n\n\nf"), "abc\nd e\n\nf")
 
 
-class Tools(unittest.TestCase):
+class Tools(Annotated):
     def test_exactly_one_tool(self):
         tools = asyncio.run(wb.server.list_tools()) if hasattr(wb.server, "list_tools") else None
         if tools is None:
@@ -460,7 +472,7 @@ class Tools(unittest.TestCase):
 
 
 @unittest.skipUnless(importlib.util.find_spec("camoufox"), "Camoufox is not installed (it is in the image)")
-class RealBrowser(unittest.TestCase):
+class RealBrowser(Annotated):
     """Camoufox for real, against two servers on loopback: 127.0.0.1 stands in for the
     public internet and 127.0.0.2 for an inward address. Nothing may reach 127.0.0.2."""
 
