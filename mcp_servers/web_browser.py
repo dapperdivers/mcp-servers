@@ -284,7 +284,7 @@ async def read(url, max_length=DEFAULT_MAX_LENGTH, start_index=0, launcher=launc
             return {"error": f"timed out: the page did not load within {NAVIGATION_TIMEOUT} seconds"}
         if guard.refused and url == guard.refused[0][0]:
             return {"error": f"refused: {guard.refused[0][1]}"}
-        return {"error": f"the page could not be loaded: {one_line(failure, 200)}"}
+        return {"error": f"the page could not be loaded: {type(failure).__name__}: {one_line(failure, 300)}"}
     finally:
         _slot.release()
 

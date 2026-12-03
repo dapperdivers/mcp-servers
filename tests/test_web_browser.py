@@ -442,6 +442,14 @@ class RealBrowser(unittest.TestCase):
         wb._slot = asyncio.Lock()
 
     def test_reads_a_page_and_nothing_reaches_inward(self):
+        try:
+            self._check()
+        except BaseException as failure:
+            # CI shows ::error:: lines as annotations, readable without the job log.
+            print("::error title=RealBrowser::" + repr(failure)[:1500].replace("\n", "%0A"), flush=True)
+            raise
+
+    def _check(self):
         result = asyncio.run(wb.read(f"{self.outer_url}/page"))
         self.assertEqual(result.get("title"), "Fixture", result)
         self.assertIn("Visible words", result["text"])
