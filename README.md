@@ -9,7 +9,7 @@ which server runs.
 | `cve`       | `cve_lookup`, `kev_recent`                        | NVD severity, CISA known-exploited status and EPSS score for a CVE; recent KEV additions.                        |
 | `deals`     | `ebay_search`, `ebay_item`, `gsa_auctions_search` | Live eBay US listings and auctions, and one listing in full (eBay Browse API); active federal surplus lots (GSA Auctions API). |
 | `weather`   | `weather_outlook`, `night_sky`                    | US forecast and alerts for a point; tonight's sky (moon, planets, ISS passes, clouds).                            |
-| `web-fetch` | `fetch`                                           | Any public web page, returned as Markdown (the upstream `mcp-server-fetch`, unchanged).                          |
+| `web-fetch` | `fetch`                                           | Any public web page, returned as Markdown (the upstream `mcp-server-fetch`, unchanged; each fetch's host and outcome are logged). |
 | `web-search` | `search`                                         | Web search results (title, URL, snippet, engines) from the cluster's own SearXNG.                                |
 
 Every server here is read-only.
@@ -119,6 +119,34 @@ back. HTML is extracted with the pure-Python extractor (the image has no Node.js
 
 - Network: any public address on 80 and 443. Give the pod a network policy that excludes the
   cluster and LAN ranges as a second layer.
+
+**Outcome log.** Every call of `fetch` writes one JSON object on one line to standard
+output, so the log store can count which sites could not be read and why:
+
+```json
+{"event": "web_fetch", "host": "example.com", "outcome": "http_403"}
+```
+
+- `host` is the host name the caller asked for, lower case, without scheme, user,
+  password, port, path, query or fragment (cut at 253 characters), or `null` when the
+  argument has no readable host. After a redirect it is still the host asked for.
+- `outcome` is one of:
+  - `ok`: the page came back.
+  - `robots`: refused by upstream's robots.txt handling, either because robots.txt
+    disallows the page (or a redirect hop) or because robots.txt answered 401, 403 or 5xx.
+  - `http_<status>`: the page answered with that error status, e.g. `http_403`.
+  - `timeout`: a connect or read timed out, for the page or for its robots.txt.
+  - `blocked_address`: the host (or a redirect hop) resolves to a private, loopback,
+    link-local or metadata address and upstream refused it.
+  - `other`: anything else, including robots.txt that could not be reached for a reason
+    other than a timeout (DNS failure, connection refused), any other connection error, a
+    body over upstream's 5 MB limit, too many redirects and rejected arguments.
+- The outcome is read from what upstream raises (its error message and the httpx exception
+  it was handling); upstream is not patched. Only the `fetch` tool is logged; the `fetch`
+  prompt and other requests are not.
+- Deliberately left out: the full URL, its path and its query string (they can carry
+  tokens and personal data), page content, robots.txt content, error text and the caller's
+  other arguments. The line has no timestamp of its own: the log store adds one.
 
 ### web-search
 
