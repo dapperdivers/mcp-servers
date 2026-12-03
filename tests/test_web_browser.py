@@ -485,6 +485,30 @@ class RealBrowser(unittest.TestCase):
 
         with mock.patch.object(wb.Guard, "on_route", on_route):
             result = asyncio.run(wb.read(f"{self.outer_url}/page"))
+        if not seen:
+            # Diagnosis: does page-level routing fire, and which versions are these?
+            import importlib.metadata as md
+
+            async def probe():
+                page_seen = []
+                async with await wb.launch_browser() as browser:
+                    page = await browser.new_page()
+
+                    async def handler(route):
+                        page_seen.append(route.request.url)
+                        await route.continue_()
+
+                    await page.route("**/*", handler)
+                    await page.goto(f"{self.outer_url}/page")
+                    return page_seen, browser.version
+
+            try:
+                page_seen, browser_version = asyncio.run(probe())
+            except Exception as error:  # noqa: BLE001
+                page_seen, browser_version = repr(error), "?"
+            print("::error title=RouteProbe::" + repr({
+                "playwright": md.version("playwright"), "camoufox": md.version("camoufox"),
+                "browser": browser_version, "page_route_saw": page_seen}), flush=True)
         self.assertEqual(self.inner_hits, [], {"routed": seen, "result": result})
         self.assertEqual(result.get("title"), "Fixture", result)
         # Camoufox wrote its fontconfig file where the server sent it, not into /opt.
