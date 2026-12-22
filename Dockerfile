@@ -20,7 +20,7 @@
 #
 # To move to a new Python: change the tag and the digest together, then let CI run the
 # tests inside the image.
-FROM python:3.15-slim@sha256:65a65fc7b30b06cb6df4930fd4650697cb23f4c2698ab81fc87e4b031bc36928
+FROM python:3.15-slim@sha256:614f36057c9e5cc2d5e0f537d9e6986170e27bc010d05aefe969ab3e11da9f5f
 
 LABEL org.opencontainers.image.source="https://github.com/dapperdivers/mcp-servers" \
       org.opencontainers.image.description="Custom MCP tool servers for a homelab's AI agents"
